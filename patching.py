@@ -159,9 +159,7 @@ async def run_get_patch_status(
 
     rows = await provider.list_resources()
     vms = [
-        row
-        for row in rows
-        if row["type"].lower() == VM_TYPE and _in_scope(row, scope)
+        row for row in rows if row["type"].lower() == VM_TYPE and _in_scope(row, scope)
     ]
     assessments = {
         a["vmId"].lower(): a for a in await provider.list_patch_assessments()
