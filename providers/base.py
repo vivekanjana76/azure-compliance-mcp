@@ -65,6 +65,45 @@ class PolicyStateRow(TypedDict):
     complianceState: str  # e.g. "Compliant" | "NonCompliant"
 
 
+class PatchAssessmentRow(TypedDict):
+    """A per-VM patch-assessment summary from the ARG ``patchassessmentresources`` table.
+
+    Mirrors the projection of a ``microsoft.compute/virtualmachines/
+    patchassessmentresults`` record (Azure Update Manager assessment data).
+    A VM with no row here has no assessment — which ``get_patch_status``
+    reports as ``not_evaluable``, never as ``current`` (SPEC §1.3).
+    """
+
+    # The VM the assessment belongs to (lowercased, like policystate IDs).
+    vmId: str
+    osType: str  # e.g. "Windows" | "Linux"
+    lastModifiedDateTime: str  # ISO-8601 timestamp of the assessment
+    # ARG shape: {"critical": n, "security": n, "other": n, ...}.
+    availablePatchCountByClassification: dict[str, int]
+
+
+class PatchStatusResult(TypedDict):
+    """One VM's patch verdict (a ``get_patch_status`` row; SPEC §1.3).
+
+    ``status`` is ``"pending" | "current" | "not_evaluable"`` — the last meaning
+    no trustworthy assessment exists (deallocated VM, or no assessment data), so
+    nothing is guessed. ``pendingUpdateCount`` is ``None`` for ``not_evaluable``
+    (unknown ≠ zero). ``source`` is always ``"arg"`` today (kept for consistency
+    with ``check_compliance``).
+    """
+
+    vmId: str
+    name: str
+    resourceGroup: str
+    subscriptionId: str
+    osType: str
+    status: str  # "pending" | "current" | "not_evaluable"
+    source: str  # "arg"
+    pendingUpdateCount: int | None
+    classifications: list[str]
+    evidence: str
+
+
 class QueryResultRow(TypedDict):
     """ARG-shaped projection returned by ``query_resources`` (SPEC §1.2)."""
 
@@ -114,5 +153,14 @@ class Provider(Protocol):
         ``resources`` row. An empty list means no guest-config policy data exists
         (e.g. nothing assigned), which the control reports as ``not_evaluable``
         rather than ``pass`` (SPEC §1.1).
+        """
+        ...
+
+    async def list_patch_assessments(self) -> list[PatchAssessmentRow]:
+        """Return per-VM patch-assessment summaries from ``patchassessmentresources``.
+
+        Backs ``get_patch_status``. A VM absent from this list has no assessment
+        data (Update Manager never ran / not onboarded), which the tool reports
+        as ``not_evaluable`` rather than ``current`` (SPEC §1.3).
         """
         ...

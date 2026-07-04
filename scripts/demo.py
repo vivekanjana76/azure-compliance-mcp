@@ -8,10 +8,11 @@ Run it:
 
     uv run python scripts/demo.py
 
-Three labeled sections, each showing the actual tool call behind it:
+Four labeled sections, each showing the actual tool call behind it:
   1. What's non-compliant?      -> check_compliance()  (default: fail rows)
   2. What can't be evaluated?   -> check_compliance(status_filter="not_evaluable")
   3. Real resources via ARG     -> query_resources()   (ARG-shaped projection)
+  4. What needs patching?       -> get_patch_status(status_filter="all")
 """
 
 from __future__ import annotations
@@ -39,6 +40,9 @@ import server  # noqa: E402
 # a 22-col control column, so section 1's evidence is capped tighter to fit.
 EVIDENCE_WIDTH = 32
 WHY_WIDTH = 40
+# Section 4 spends columns on Status (13: "not_evaluable") and Pending, so its
+# evidence cap is the tightest: 18+13+7+29 content + borders = exactly 80.
+PATCH_EVIDENCE_WIDTH = 29
 
 
 def _trim(value: object, width: int) -> str:
@@ -93,6 +97,9 @@ async def main() -> None:
             )
         ).data
         resources = (await client.call_tool("query_resources", {})).data
+        patches = (
+            await client.call_tool("get_patch_status", {"status_filter": "all"})
+        ).data
 
     # 1. What's actively non-compliant? (the default view)
     _section(
@@ -130,7 +137,33 @@ async def main() -> None:
         [[r.name, r.type, r.resourceGroup] for r in resources],
         caps=[18, 34, 16],
     )
-    print(f"  → {len(resources)} resources.\n")
+    print(f"  → {len(resources)} resources.")
+
+    # 4. Patch posture — same honesty model: unknown is null, never a fake 0.
+    _section(
+        4,
+        "What needs patching?",
+        'get_patch_status(status_filter="all")',
+        'default surfaces "pending" only',
+    )
+    _render_table(
+        ["VM", "Status", "Pending", "Evidence"],
+        [
+            [
+                r.name,
+                r.status,
+                "null" if r.pendingUpdateCount is None else str(r.pendingUpdateCount),
+                _trim(r.evidence, PATCH_EVIDENCE_WIDTH),
+            ]
+            for r in patches
+        ],
+        caps=[18, 13, 7, PATCH_EVIDENCE_WIDTH],
+    )
+    not_evaluable_patches = [r for r in patches if r.status == "not_evaluable"]
+    print(
+        f"  → {len(not_evaluable_patches)} VMs not evaluable "
+        "(deallocated / never assessed): pending is null, not 0.\n"
+    )
 
 
 if __name__ == "__main__":
