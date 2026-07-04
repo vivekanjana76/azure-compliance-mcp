@@ -65,13 +65,64 @@ General resource lookup with structured filters (a guarded subset of ARG/KQL).
 - **Notes:** Read-only projection only; no mutating KQL operators accepted.
 
 ### 1.3 `get_patch_status`
-Patch / update assessment across virtual machines.
+Patch / update assessment across virtual machines. Follows the same honesty
+model as `check_compliance`: every finding states its `status`, its `source`,
+and — when Azure cannot assess a VM — an explicit `not_evaluable` with
+evidence, never a fabricated "current/patched".
 
 - **Params:**
   - `scope: str | None`
   - `severity: Literal["critical", "security", "all"] = "all"`
-  - `only_pending: bool = True`
-- **Returns:** list of `{ vmId, name, osType, pendingUpdates, lastAssessed, rebootPending, classifications }`.
+  - `status_filter: Literal["pending", "current", "not_evaluable", "all"] = "pending"`
+- **Returns:** list of `{ vmId, name, resourceGroup, subscriptionId, osType,
+  status: "pending"|"current"|"not_evaluable", source, pendingUpdateCount,
+  classifications, evidence }`
+  - `status` — `pending` (assessment found outstanding updates), `current`
+    (assessment ran and found none outstanding for the requested `severity`),
+    `not_evaluable` (no trustworthy assessment exists; see below).
+  - `source: "arg"` — every finding is produced from Azure Resource Graph
+    patch-assessment data (see source of truth below). No other source is used,
+    so the field is constant today; it is included for consistency with
+    `check_compliance` and to stay honest if a second source is ever added.
+  - `pendingUpdateCount` / `classifications` — from the assessment row; `0` /
+    empty for `current`, `null` / empty for `not_evaluable` (unknown ≠ zero).
+  - `evidence` — provenance for the row: the assessment timestamp and summary
+    for `pending`/`current`, or the reason assessment is impossible for
+    `not_evaluable`.
+
+#### Source of truth
+The ARG **`patchassessmentresources`** table (Azure Update Manager assessment
+data: per-VM assessment summaries and per-update rows, including
+classifications) is the sole source of patch findings. The
+**`healthresources`** table is *not* a patch source — it only informs the
+`not_evaluable` evidence (VM availability/power state) so the tool can say
+*why* no assessment exists. A VM's patch posture is never inferred from
+resource properties or health signals alone.
+
+#### `not_evaluable` cases (explicit)
+- **VM is deallocated / stopped** — Azure cannot run a patch assessment
+  against a stopped VM. Returned as `not_evaluable` with evidence naming the
+  power state (e.g. `"VM deallocated; Update Manager cannot assess a stopped
+  VM"`), never as `current`.
+- **No assessment data exists** — the VM has no row in
+  `patchassessmentresources` (Update Manager assessment never ran, or the VM
+  is not onboarded). Returned as `not_evaluable` with evidence
+  (e.g. `"no patch assessment found in ARG; periodic assessment not
+  configured"`), never as `current`.
+
+#### Notes
+- **Default call** (`status_filter="pending"`) answers "which VMs have pending
+  updates?" and **excludes** `not_evaluable` rows; those are reachable via
+  `status_filter="not_evaluable"` — the same discipline as `check_compliance`
+  (default surfaces actionable findings; unknowns are opt-in, not hidden).
+- **Mock reshaping:** the mock dataset must be reshaped to be ARG-faithful:
+  synthetic `patchassessmentresources`-shaped assessment rows for a subset of
+  VMs (mix of `pending` and `current`), plus VMs deliberately *without*
+  assessment rows and at least one deallocated VM, so all three statuses are
+  exercised by the same mapping logic that serves live mode.
+- **Live behavior:** expect `not_evaluable` to be common — deallocated VMs and
+  VMs never onboarded to Update Manager both lack assessment data. The tool
+  reports that honestly rather than defaulting them to `current`.
 
 ### 1.4 `find_orphaned_rbac`
 Find role assignments whose principal (user / group / service principal) no
