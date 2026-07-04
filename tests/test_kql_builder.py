@@ -6,8 +6,10 @@ These run in CI (no Azure needed) — they only build query strings.
 from providers.base import ResourceFilter
 from providers.live import (
     _GUEST_CONFIG_CATEGORY,
+    _PATCH_ASSESSMENT_TYPE,
     _PROJECT,
     _build_guest_config_query,
+    _build_patch_assessment_query,
     _build_query,
     _kql_str,
 )
@@ -81,6 +83,29 @@ def test_build_guest_config_query_targets_policyresources():
         "complianceState",
     ):
         assert col in q
+
+
+def test_build_patch_assessment_query_targets_patchassessmentresources():
+    q = _build_patch_assessment_query()
+    lines = q.splitlines()
+    # Reads the patchassessmentresources table (Update Manager assessment data).
+    assert lines[0] == "patchassessmentresources"
+    # Keeps only per-VM assessment summaries — the type filter drops the
+    # per-update `.../softwarepatches` child rows in the same table.
+    assert f"| where type =~ {_kql_str(_PATCH_ASSESSMENT_TYPE)}" in lines
+    assert _PATCH_ASSESSMENT_TYPE.endswith("/patchassessmentresults")
+    # The one literal is escaped via _kql_str (same discipline as every query).
+    assert _kql_str(_PATCH_ASSESSMENT_TYPE) in q
+    # Projects the flat PatchAssessmentRow columns _to_patch_assessment_row reads.
+    for col in (
+        "vmId",
+        "osType",
+        "lastModifiedDateTime",
+        "availablePatchCountByClassification",
+    ):
+        assert col in q
+    # vmId is the owning VM's id: the assessment id trimmed at the child segment.
+    assert 'split(tolower(id), "/patchassessmentresults/")[0]' in q
 
 
 def test_build_query_is_injection_safe():

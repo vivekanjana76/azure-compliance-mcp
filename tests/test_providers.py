@@ -99,6 +99,51 @@ def test_mock_guest_config_states_are_independent_copies():
     assert second[0]["complianceState"] != "mutated"
 
 
+def test_mock_patch_assessments_shape_and_coverage():
+    assessments = asyncio.run(MockProvider().list_patch_assessments())
+    # Only two VMs have assessment rows: one current, one pending. The other two
+    # (never assessed / deallocated) are absent — get_patch_status reports them
+    # as not_evaluable, never "current".
+    assert {a["vmId"].rsplit("/", 1)[-1] for a in assessments} == {
+        "vm-web-prod-01",
+        "vm-web-prod-02",
+    }
+    for a in assessments:
+        assert set(a) == {
+            "vmId",
+            "osType",
+            "lastModifiedDateTime",
+            "availablePatchCountByClassification",
+        }
+        # ARG-derived vmIds are lowercased (like policystate resource ids).
+        assert a["vmId"] == a["vmId"].lower()
+        counts = a["availablePatchCountByClassification"]
+        assert counts and all(isinstance(n, int) for n in counts.values())
+
+
+def test_mock_vm_power_state_is_arg_faithful():
+    # Power state lives under extended.instanceView (real ARG shape); exactly
+    # one VM is deallocated (the get_patch_status not_evaluable case).
+    vms = [r for r in _resources() if r["type"] == "microsoft.compute/virtualmachines"]
+    codes = {
+        vm["name"]: vm["properties"]["extended"]["instanceView"]["powerState"]["code"]
+        for vm in vms
+    }
+    assert codes["vm-legacy-01"] == "PowerState/deallocated"
+    assert all(
+        code == "PowerState/running"
+        for name, code in codes.items()
+        if name != "vm-legacy-01"
+    )
+
+
+def test_mock_patch_assessments_are_independent_copies():
+    first = asyncio.run(MockProvider().list_patch_assessments())
+    first[0]["availablePatchCountByClassification"]["critical"] = 99
+    second = asyncio.run(MockProvider().list_patch_assessments())
+    assert second[0]["availablePatchCountByClassification"].get("critical") != 99
+
+
 def test_mock_returns_independent_copies():
     # Mutating one call's result must not leak into the next.
     first = asyncio.run(MockProvider().list_resources())

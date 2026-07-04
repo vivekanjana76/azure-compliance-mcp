@@ -28,6 +28,7 @@ natural language. Built with FastMCP 3.x.
   implement -> commit -> `gh pr create` referencing the issue -> wait for the user to merge.
 - NEVER push directly to main. main is protected.
 - Conventional Commits: feat:, fix:, docs:, test:, chore:
+- Before every push, run BOTH `uv run ruff check .` AND `uv run ruff format --check .`.
 - Tag releases (v0.1.0, ...) at milestones.
 - Keep commits meaningful and scoped — no padding, no noise commits.
 

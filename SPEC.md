@@ -93,11 +93,13 @@ evidence, never a fabricated "current/patched".
 #### Source of truth
 The ARG **`patchassessmentresources`** table (Azure Update Manager assessment
 data: per-VM assessment summaries and per-update rows, including
-classifications) is the sole source of patch findings. The
-**`healthresources`** table is *not* a patch source — it only informs the
-`not_evaluable` evidence (VM availability/power state) so the tool can say
-*why* no assessment exists. A VM's patch posture is never inferred from
-resource properties or health signals alone.
+classifications) is the sole source of patch findings. The power state that
+drives the deallocated `not_evaluable` case is read from the VM's own ARG
+`resources` row (`properties.extended.instanceView.powerState`) — no second
+health table is needed, and **`healthresources`** is *not* queried and is
+never a patch source. Power/health signals only inform `not_evaluable`
+evidence (saying *why* no assessment exists); a VM's patch posture is never
+inferred from resource properties or health signals alone.
 
 #### `not_evaluable` cases (explicit)
 - **VM is deallocated / stopped** — Azure cannot run a patch assessment

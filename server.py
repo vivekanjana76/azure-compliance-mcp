@@ -18,8 +18,9 @@ from typing import Literal
 from fastmcp import FastMCP
 
 from compliance import ComplianceResult, run_check_compliance
+from patching import run_get_patch_status
 from providers import get_provider
-from providers.base import QueryResultRow
+from providers.base import PatchStatusResult, QueryResultRow
 from query import run_query_resources
 
 mcp = FastMCP("azure-compliance-mcp")
@@ -114,6 +115,43 @@ async def query_resources(
         tag_filters=tag_filters,
         name_contains=name_contains,
         limit=limit,
+    )
+
+
+@mcp.tool
+async def get_patch_status(
+    scope: str | None = None,
+    severity: Literal["critical", "security", "all"] = "all",
+    status_filter: Literal["pending", "current", "not_evaluable", "all"] = "pending",
+) -> list[PatchStatusResult]:
+    """Report per-VM patch/update posture from Azure Resource Graph patch assessments.
+
+    Honest about provenance: every finding carries `source="arg"` — verdicts
+    come from the ARG `patchassessmentresources` table (Azure Update Manager
+    assessment data), never inferred from resource properties alone. A VM whose
+    posture cannot be trusted is `not_evaluable` — a deallocated/stopped VM
+    (Azure cannot assess a stopped VM) or a VM with no assessment data — with
+    `pendingUpdateCount` null (unknown, not zero), never a fake "current".
+
+    Args:
+        scope: Restrict to VMs whose ARG resource ID contains this string
+            (matches a subscription id, resource group, or resource name).
+        severity: Which update classifications count: "critical" (critical
+            only), "security" (critical + security), or "all" (default).
+        status_filter: Return only "pending" VMs (default), only "current",
+            only "not_evaluable", or "all". The default answers "which VMs have
+            pending updates?" and excludes "not_evaluable".
+
+    Returns:
+        One row per VM, each with `status` ("pending" | "current" |
+        "not_evaluable"), `source`, `pendingUpdateCount` (null when
+        not_evaluable), the pending `classifications`, and honest `evidence`.
+    """
+    return await run_get_patch_status(
+        _provider,
+        scope=scope,
+        severity=severity,
+        status_filter=status_filter,
     )
 
 

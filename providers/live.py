@@ -21,7 +21,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from providers.base import PolicyStateRow, ResourceFilter, ResourceRow
+from providers.base import (
+    PatchAssessmentRow,
+    PolicyStateRow,
+    ResourceFilter,
+    ResourceRow,
+)
 
 _PROJECT = (
     "| project id, name, type, location, resourceGroup, "
@@ -33,6 +38,11 @@ _PAGE_SIZE = 1000
 # Guest-configuration policies are categorized "Guest Configuration" in Azure
 # Policy; their compliance shows up in the `policyresources` policystates table.
 _GUEST_CONFIG_CATEGORY = "Guest Configuration"
+
+# The per-VM assessment *summary* type in `patchassessmentresources`; the same
+# table also holds per-update `.../softwarepatches` child rows, which the type
+# filter excludes.
+_PATCH_ASSESSMENT_TYPE = "microsoft.compute/virtualmachines/patchassessmentresults"
 
 
 def _kql_str(value: str) -> str:
@@ -95,6 +105,49 @@ def _build_guest_config_query() -> str:
     )
 
 
+def _build_patch_assessment_query() -> str:
+    """Build the read-only ARG ``patchassessmentresources`` query (SPEC §1.3).
+
+    Takes no user input, but the one literal (the assessment type) is still
+    encoded via ``_kql_str`` — the same escaping discipline as every other
+    query, so no value can become query syntax. The `where` keeps only the
+    per-VM assessment summaries (dropping per-update ``softwarepatches`` child
+    rows), and the assessment id (``.../<vm>/patchAssessmentResults/latest``)
+    is trimmed to the owning VM's id.
+    """
+    return "\n".join(
+        [
+            "patchassessmentresources",
+            f"| where type =~ {_kql_str(_PATCH_ASSESSMENT_TYPE)}",
+            '| project vmId = tostring(split(tolower(id), "/patchassessmentresults/")[0]),'
+            " osType = tostring(properties.osType),"
+            " lastModifiedDateTime = tostring(properties.lastModifiedDateTime),"
+            " availablePatchCountByClassification ="
+            " properties.availablePatchCountByClassification",
+        ]
+    )
+
+
+def _to_patch_assessment_row(item: dict[str, Any]) -> PatchAssessmentRow:
+    """Normalize one projected ``patchassessmentresources`` record.
+
+    Classification counts arrive as a dynamic ARG bag; only numeric entries are
+    kept (as ints), so a malformed record can never masquerade as a count.
+    """
+    raw_counts = item.get("availablePatchCountByClassification") or {}
+    counts: dict[str, int] = {}
+    if isinstance(raw_counts, dict):
+        for key, value in raw_counts.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                counts[str(key)] = int(value)
+    return PatchAssessmentRow(
+        vmId=(item.get("vmId") or "").lower(),
+        osType=item.get("osType") or "",
+        lastModifiedDateTime=item.get("lastModifiedDateTime") or "",
+        availablePatchCountByClassification=counts,
+    )
+
+
 def _to_policy_state_row(item: dict[str, Any]) -> PolicyStateRow:
     """Normalize one projected ``policyresources`` record into a ``PolicyStateRow``."""
     return PolicyStateRow(
@@ -144,6 +197,11 @@ class LiveProvider:
         query = _build_guest_config_query()
         items = await asyncio.to_thread(self._run_query_sync, query)
         return [_to_policy_state_row(item) for item in items]
+
+    async def list_patch_assessments(self) -> list[PatchAssessmentRow]:
+        query = _build_patch_assessment_query()
+        items = await asyncio.to_thread(self._run_query_sync, query)
+        return [_to_patch_assessment_row(item) for item in items]
 
     def _run_query_sync(self, query: str) -> list[dict[str, Any]]:
         """Run one read-only ARG query, paging through every result.

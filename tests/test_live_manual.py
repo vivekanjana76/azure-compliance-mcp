@@ -15,6 +15,7 @@ import os
 import pytest
 
 from compliance import run_check_compliance
+from patching import run_get_patch_status
 from providers.factory import get_provider
 from query import run_query_resources
 
@@ -75,6 +76,42 @@ def test_live_guest_config_states_are_policystate_shaped():
     states = asyncio.run(provider.list_guest_config_states())
     for state in states:
         assert set(state) == POLICY_STATE_KEYS
+
+
+PATCH_ASSESSMENT_KEYS = {
+    "vmId",
+    "osType",
+    "lastModifiedDateTime",
+    "availablePatchCountByClassification",
+}
+
+
+def test_live_patch_assessments_are_arg_shaped():
+    # A tenant with no Update Manager assessments is a valid result (empty
+    # list); only shape is asserted. patchassessmentresources is read-only.
+    provider = get_provider("live")
+    rows = asyncio.run(provider.list_patch_assessments())
+    for row in rows:
+        assert set(row) == PATCH_ASSESSMENT_KEYS
+        assert row["vmId"] == row["vmId"].lower()
+        assert row["vmId"].startswith("/subscriptions/")
+        counts = row["availablePatchCountByClassification"]
+        assert all(isinstance(n, int) for n in counts.values())
+
+
+def test_live_get_patch_status_never_fabricates_current():
+    # Deallocated / never-assessed VMs must be not_evaluable with a null
+    # pendingUpdateCount (unknown != 0) — live tenants commonly have such VMs.
+    provider = get_provider("live")
+    rows = asyncio.run(run_get_patch_status(provider, status_filter="all"))
+    for row in rows:
+        assert row["source"] == "arg"
+        assert row["status"] in {"pending", "current", "not_evaluable"}
+        if row["status"] == "not_evaluable":
+            assert row["pendingUpdateCount"] is None
+            assert row["evidence"]
+        else:
+            assert isinstance(row["pendingUpdateCount"], int)
 
 
 def test_live_check_compliance_guest_config_never_silently_passes():
