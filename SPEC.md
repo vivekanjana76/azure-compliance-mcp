@@ -128,13 +128,75 @@ inferred from resource properties or health signals alone.
 
 ### 1.4 `find_orphaned_rbac`
 Find role assignments whose principal (user / group / service principal) no
-longer exists — a common security-hygiene gap.
+longer exists — an orphaned-RBAC security-hygiene gap. Follows the same honesty
+model as `check_compliance` and `get_patch_status`: every finding states its
+`status`, its `source`, and honest `evidence` — and when principal existence
+cannot be resolved, the finding is `not_evaluable`, never guessed.
 
 - **Params:**
   - `scope: str | None`
   - `principal_type: Literal["user", "group", "servicePrincipal", "all"] = "all"`
-- **Returns:** list of `{ roleAssignmentId, roleDefinitionName, principalId, principalType, scope, reason }`
-  where `reason` explains why it is considered orphaned (e.g. `principal_not_found`).
+  - `status_filter: Literal["orphaned", "active", "not_evaluable", "all"] = "orphaned"`
+- **Returns:** list of `{ roleAssignmentId, roleDefinitionName, principalId,
+  principalType, scope, status: "orphaned"|"active"|"not_evaluable", source,
+  evidence }`
+  - `status` — `orphaned` (the principal is **positively confirmed** gone from
+    the directory), `active` (the principal is confirmed to exist),
+    `not_evaluable` (existence could not be resolved; see below).
+  - `evidence` — explains *why*, naming both steps: e.g.
+    `"assignment from ARG authorizationresources; principal not found in the
+    directory (Graph GET /directoryObjects/{id} returned 404)"`, or
+    `"could not resolve principal existence — Graph directory-read permission
+    unavailable"`.
+
+#### Two-step resolution (explicit)
+Detecting an orphan takes two independent signals, and the spec treats them as
+such:
+1. **Role assignments** come from the ARG **`authorizationresources`** table
+   (`microsoft.authorization/roleassignments`): assignment id, role definition,
+   `principalId`, `principalType`, scope. ARG stores only the principal's GUID
+   — it cannot say whether that principal still exists.
+2. **Principal existence** is resolved separately against the directory
+   (**Entra ID via Microsoft Graph**, e.g. `directoryObjects/getByIds`). Only
+   this step can turn an assignment into an `orphaned` or `active` verdict.
+
+#### Honesty model — orphaned is a *positive* finding
+An assignment is `orphaned` **only** when the directory positively confirms the
+principal is gone (a definitive not-found for that GUID). If existence *cannot*
+be resolved — no Graph permission, directory unreachable, resolution not
+attempted — the finding is `not_evaluable` with evidence saying exactly why.
+It is **never** reported as `orphaned` on a guess: a false "orphaned" invites
+deleting a live principal's access, which is a dangerous action to trigger from
+bad data. Unresolvable ⇒ `not_evaluable`, always.
+
+#### `source` field
+`orphaned` / `active` / `not_evaluable` rows all carry **`source="graph"`** —
+the directory is the signal that decides (or would decide) the verdict. This
+follows the `check_compliance` rule that `source` names the data source that
+*produced the verdict* (as `guest_config_extension` carries
+`source="azure_policy"` even though the VM row itself comes from ARG): the ARG
+`authorizationresources` row alone can never prove an orphan, so labeling these
+findings `"arg"` would overstate what ARG established. The evidence string
+always records both steps (the ARG assignment *and* how existence was — or was
+not — determined), so provenance of the assignment data is never lost.
+
+#### Notes
+- **Default call** (`status_filter="orphaned"`) answers the actionable question
+  "which assignments point at principals that no longer exist?" and **excludes**
+  `not_evaluable` rows; those are reachable via
+  `status_filter="not_evaluable"` (or `"all"`) — the same discipline as the
+  other tools (actionable by default; unknowns opt-in, not hidden).
+- **Mock reshaping:** the mock dataset models all three verdicts with
+  ARG-faithful `authorizationresources`-shaped assignment rows plus a synthetic
+  directory: assignments whose principal exists (`active`), assignments whose
+  principal is positively absent (`orphaned`), and assignments whose principal
+  cannot be resolved (`not_evaluable`) — so the same mapping logic serves both
+  modes.
+- **Live behavior:** expect `not_evaluable` to be common. `DefaultAzureCredential`
+  in a personal tenant frequently lacks Graph directory-read permission
+  (`Directory.Read.All` or equivalent); in that case every assignment resolves
+  to `not_evaluable` with evidence naming the missing permission — which is
+  honest and expected, not a failure. No verdict is downgraded to a guess.
 
 ### 1.5 `summarize_health`
 Rolled-up infrastructure-health summary across the above signals — intended as
