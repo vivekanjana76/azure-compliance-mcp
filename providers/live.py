@@ -12,8 +12,13 @@ concatenated raw — which prevents query injection. (ARG is a read-only query A
 regardless, so there is no mutation surface.)
 
 The Azure SDK clients are synchronous, so calls run in a worker thread. Heavy
-imports (azure.*) are deferred to first use so importing this module — and
-constructing ``LiveProvider`` — stays cheap and credential-free.
+imports (azure.*, httpx) are deferred to first use so importing this module —
+and constructing ``LiveProvider`` — stays cheap and credential-free.
+
+For ``find_orphaned_rbac`` (SPEC §1.4) the provider also resolves principal
+existence against Microsoft Graph (``directoryObjects/getByIds``) using the
+same ``DefaultAzureCredential`` — read-only, and any resolution failure yields
+unresolved ids (→ ``not_evaluable``), never a guessed orphan.
 """
 
 from __future__ import annotations
@@ -24,8 +29,10 @@ from typing import Any
 from providers.base import (
     PatchAssessmentRow,
     PolicyStateRow,
+    PrincipalResolution,
     ResourceFilter,
     ResourceRow,
+    RoleAssignmentRow,
 )
 
 _PROJECT = (
@@ -43,6 +50,17 @@ _GUEST_CONFIG_CATEGORY = "Guest Configuration"
 # table also holds per-update `.../softwarepatches` child rows, which the type
 # filter excludes.
 _PATCH_ASSESSMENT_TYPE = "microsoft.compute/virtualmachines/patchassessmentresults"
+
+# Role assignments and role definitions both live in `authorizationresources`.
+_ROLE_ASSIGNMENT_TYPE = "microsoft.authorization/roleassignments"
+_ROLE_DEFINITION_TYPE = "microsoft.authorization/roledefinitions"
+
+# Microsoft Graph endpoints for principal-existence resolution (SPEC §1.4
+# step 2). getByIds returns only the objects that exist: an id omitted from a
+# *successful* response is positively gone. One POST, max 1000 ids per call.
+_GRAPH_SCOPE = "https://graph.microsoft.com/.default"
+_GRAPH_GET_BY_IDS_URL = "https://graph.microsoft.com/v1.0/directoryObjects/getByIds"
+_GRAPH_GET_BY_IDS_MAX = 1000
 
 
 def _kql_str(value: str) -> str:
@@ -148,6 +166,50 @@ def _to_patch_assessment_row(item: dict[str, Any]) -> PatchAssessmentRow:
     )
 
 
+def _build_role_assignments_query() -> str:
+    """Build the read-only ARG ``authorizationresources`` query (SPEC §1.4 step 1).
+
+    Takes no user input, but both type literals are still encoded via
+    ``_kql_str`` (same escaping discipline). Role assignments carry only a
+    ``roleDefinitionId``, so the human-readable role name is left-joined from
+    the ``roledefinitions`` rows in the same table, keyed on the definition's
+    trailing GUID (built-in definitions repeat per subscription, hence the
+    ``take_any`` dedupe). A missing name leaves ``roleDefinitionName`` empty —
+    it never affects the verdict.
+    """
+    return "\n".join(
+        [
+            "authorizationresources",
+            f"| where type =~ {_kql_str(_ROLE_ASSIGNMENT_TYPE)}",
+            "| extend roleDefGuid ="
+            ' tolower(extract(@"([^/]+)$", 1, tostring(properties.roleDefinitionId)))',
+            "| join kind=leftouter (",
+            "    authorizationresources",
+            f"    | where type =~ {_kql_str(_ROLE_DEFINITION_TYPE)}",
+            '    | extend roleDefGuid = tolower(extract(@"([^/]+)$", 1, id))',
+            "    | summarize roleDefinitionName ="
+            " take_any(tostring(properties.roleName)) by roleDefGuid",
+            ") on roleDefGuid",
+            "| project roleAssignmentId = id,"
+            " roleDefinitionName,"
+            " principalId = tostring(properties.principalId),"
+            " principalType = tostring(properties.principalType),"
+            " scope = tostring(properties.scope)",
+        ]
+    )
+
+
+def _to_role_assignment_row(item: dict[str, Any]) -> RoleAssignmentRow:
+    """Normalize one projected ``authorizationresources`` record."""
+    return RoleAssignmentRow(
+        roleAssignmentId=item.get("roleAssignmentId", "") or "",
+        roleDefinitionName=item.get("roleDefinitionName", "") or "",
+        principalId=item.get("principalId", "") or "",
+        principalType=item.get("principalType", "") or "",
+        scope=item.get("scope", "") or "",
+    )
+
+
 def _to_policy_state_row(item: dict[str, Any]) -> PolicyStateRow:
     """Normalize one projected ``policyresources`` record into a ``PolicyStateRow``."""
     return PolicyStateRow(
@@ -173,18 +235,29 @@ def _to_resource_row(item: dict[str, Any]) -> ResourceRow:
 
 
 class LiveProvider:
-    """``Provider`` backed by Azure Resource Graph."""
+    """``Provider`` backed by Azure Resource Graph (+ Microsoft Graph for §1.4)."""
 
     def __init__(self) -> None:
         self._client: Any | None = None
+        self._credential: Any | None = None
+
+    def _ensure_credential(self) -> Any:
+        if self._credential is None:
+            from azure.identity import DefaultAzureCredential
+
+            self._credential = DefaultAzureCredential()
+        return self._credential
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            from azure.identity import DefaultAzureCredential
             from azure.mgmt.resourcegraph import ResourceGraphClient
 
-            self._client = ResourceGraphClient(DefaultAzureCredential())
+            self._client = ResourceGraphClient(self._ensure_credential())
         return self._client
+
+    def _get_graph_token(self) -> str:
+        """Acquire a Microsoft Graph token from the same DefaultAzureCredential."""
+        return self._ensure_credential().get_token(_GRAPH_SCOPE).token
 
     async def list_resources(
         self, resource_filter: ResourceFilter | None = None
@@ -202,6 +275,77 @@ class LiveProvider:
         query = _build_patch_assessment_query()
         items = await asyncio.to_thread(self._run_query_sync, query)
         return [_to_patch_assessment_row(item) for item in items]
+
+    async def list_role_assignments(self) -> list[RoleAssignmentRow]:
+        query = _build_role_assignments_query()
+        items = await asyncio.to_thread(self._run_query_sync, query)
+        return [_to_role_assignment_row(item) for item in items]
+
+    async def resolve_principal_existence(
+        self, principal_ids: list[str]
+    ) -> PrincipalResolution:
+        """Resolve principal existence via Microsoft Graph getByIds (SPEC §1.4).
+
+        Uses the shared ``DefaultAzureCredential`` for a Graph token and calls
+        ``directoryObjects/getByIds`` directly over HTTPS (read-only; no extra
+        Graph SDK dependency). Any failure — token acquisition, a 401/403
+        (missing directory-read permission such as Directory.Read.All), or an
+        unreachable endpoint — returns *every* requested id as unresolved with
+        the exact reason, including ids from chunks that had already succeeded:
+        a partial directory view must never classify a principal as missing.
+        """
+        requested = sorted({pid.lower() for pid in principal_ids if pid})
+        if not requested:
+            return PrincipalResolution()
+
+        try:
+            token = await asyncio.to_thread(self._get_graph_token)
+        except Exception as exc:
+            return PrincipalResolution(
+                unresolved_reason=(
+                    "could not acquire a Microsoft Graph token via "
+                    f"DefaultAzureCredential ({type(exc).__name__}: {exc})"
+                )
+            )
+
+        import httpx
+
+        found: set[str] = set()
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                for start in range(0, len(requested), _GRAPH_GET_BY_IDS_MAX):
+                    chunk = requested[start : start + _GRAPH_GET_BY_IDS_MAX]
+                    response = await client.post(
+                        _GRAPH_GET_BY_IDS_URL,
+                        json={"ids": chunk},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    if response.status_code in (401, 403):
+                        return PrincipalResolution(
+                            unresolved_reason=(
+                                f"Microsoft Graph returned HTTP {response.status_code} "
+                                "for directoryObjects/getByIds — directory-read "
+                                "permission (e.g. Directory.Read.All) unavailable"
+                            )
+                        )
+                    response.raise_for_status()
+                    found.update(
+                        str(obj.get("id", "")).lower()
+                        for obj in response.json().get("value", [])
+                    )
+        except httpx.HTTPError as exc:
+            return PrincipalResolution(
+                unresolved_reason=(
+                    "Microsoft Graph directoryObjects/getByIds failed "
+                    f"({type(exc).__name__}: {exc})"
+                )
+            )
+
+        # Every chunk succeeded: ids Graph did not return are positively gone.
+        return PrincipalResolution(
+            existing=frozenset(found & set(requested)),
+            missing=frozenset(set(requested) - found),
+        )
 
     def _run_query_sync(self, query: str) -> list[dict[str, Any]]:
         """Run one read-only ARG query, paging through every result.

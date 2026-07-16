@@ -20,6 +20,10 @@ Patch posture follows the same discipline (SPEC §1.3): assessment summaries are
 modeled as separate ``patchassessmentresources``-shaped rows, and the fixture
 covers all three verdicts — a current VM, a pending VM, a VM that was never
 assessed, and a deallocated VM (both of the latter are not_evaluable).
+
+RBAC follows it too (SPEC §1.4): ``authorizationresources``-shaped role
+assignments plus a synthetic directory, covering active, orphaned (positively
+absent), and not_evaluable (resolution unavailable) — never an orphan by guess.
 """
 
 from __future__ import annotations
@@ -29,8 +33,10 @@ import copy
 from providers.base import (
     PatchAssessmentRow,
     PolicyStateRow,
+    PrincipalResolution,
     ResourceFilter,
     ResourceRow,
+    RoleAssignmentRow,
 )
 from providers.filtering import apply_filter
 
@@ -240,6 +246,88 @@ _MOCK_PATCH_ASSESSMENTS: list[PatchAssessmentRow] = [
 ]
 
 
+# --- RBAC fixture (SPEC §1.4) -------------------------------------------------
+#
+# Role assignments are ARG `authorizationresources`-shaped; whether a principal
+# exists is a *separate* signal, modeled as a synthetic directory below. The
+# four assignments cover every verdict: active (principal present), orphaned
+# x2 (principal positively absent), and not_evaluable (resolution unavailable).
+
+_PRINCIPAL_ALICE = "aaaaaaaa-0000-0000-0000-000000000001"  # User, exists
+_PRINCIPAL_GONE_SP = "bbbbbbbb-0000-0000-0000-000000000002"  # SP, deleted
+_PRINCIPAL_GONE_GROUP = "cccccccc-0000-0000-0000-000000000003"  # Group, deleted
+_PRINCIPAL_UNRESOLVED = "dddddddd-0000-0000-0000-000000000004"  # User, unknown
+
+# The synthetic directory: ids that exist. Requested ids not present here (and
+# not in the unresolvable set) are *positively* absent — mirroring Microsoft
+# Graph getByIds, where a successful lookup that omits an id confirms deletion.
+_DIRECTORY_EXISTING = {_PRINCIPAL_ALICE}
+
+# Ids whose lookup fails (simulating a missing Graph directory-read
+# permission): neither existing nor missing -> not_evaluable, never orphaned.
+_DIRECTORY_UNRESOLVABLE = {_PRINCIPAL_UNRESOLVED}
+_DIRECTORY_UNRESOLVED_REASON = (
+    "Microsoft Graph resolution was unavailable for this principal "
+    "(mock: simulates a missing Directory.Read.All permission)"
+)
+
+
+def _role_assignment(
+    guid: str,
+    scope: str,
+    role_name: str,
+    principal_id: str,
+    principal_type: str,
+) -> RoleAssignmentRow:
+    return RoleAssignmentRow(
+        roleAssignmentId=(
+            f"{scope}/providers/Microsoft.Authorization/roleAssignments/{guid}"
+        ),
+        roleDefinitionName=role_name,
+        principalId=principal_id,
+        principalType=principal_type,  # ARG capitalizes: User/Group/ServicePrincipal
+        scope=scope,
+    )
+
+
+_SUB_SCOPE = f"/subscriptions/{SUBSCRIPTION_ID}"
+
+_MOCK_ROLE_ASSIGNMENTS: list[RoleAssignmentRow] = [
+    # active: alice exists in the directory.
+    _role_assignment(
+        "11111111-0000-0000-0000-00000000000a",
+        f"{_SUB_SCOPE}/resourceGroups/rg-prod",
+        "Reader",
+        _PRINCIPAL_ALICE,
+        "User",
+    ),
+    # orphaned: the service principal was deleted (positively absent).
+    _role_assignment(
+        "22222222-0000-0000-0000-00000000000b",
+        f"{_SUB_SCOPE}/resourceGroups/rg-prod",
+        "Contributor",
+        _PRINCIPAL_GONE_SP,
+        "ServicePrincipal",
+    ),
+    # orphaned at subscription scope: the group was deleted.
+    _role_assignment(
+        "33333333-0000-0000-0000-00000000000c",
+        _SUB_SCOPE,
+        "Owner",
+        _PRINCIPAL_GONE_GROUP,
+        "Group",
+    ),
+    # not_evaluable: this user's existence cannot be resolved.
+    _role_assignment(
+        "44444444-0000-0000-0000-00000000000d",
+        f"{_SUB_SCOPE}/resourceGroups/rg-dev",
+        "Reader",
+        _PRINCIPAL_UNRESOLVED,
+        "User",
+    ),
+]
+
+
 class MockProvider:
     """In-memory ``Provider`` backed by the seeded dataset above."""
 
@@ -257,3 +345,22 @@ class MockProvider:
 
     async def list_patch_assessments(self) -> list[PatchAssessmentRow]:
         return copy.deepcopy(_MOCK_PATCH_ASSESSMENTS)
+
+    async def list_role_assignments(self) -> list[RoleAssignmentRow]:
+        return copy.deepcopy(_MOCK_ROLE_ASSIGNMENTS)
+
+    async def resolve_principal_existence(
+        self, principal_ids: list[str]
+    ) -> PrincipalResolution:
+        # Mirrors Graph getByIds semantics: requested ids found in the
+        # directory are existing; ids a successful lookup omits are positively
+        # missing; ids whose lookup fails are neither (-> not_evaluable).
+        requested = {pid.lower() for pid in principal_ids if pid}
+        existing = {pid for pid in requested if pid in _DIRECTORY_EXISTING}
+        unresolvable = {pid for pid in requested if pid in _DIRECTORY_UNRESOLVABLE}
+        missing = requested - existing - unresolvable
+        return PrincipalResolution(
+            existing=frozenset(existing),
+            missing=frozenset(missing),
+            unresolved_reason=_DIRECTORY_UNRESOLVED_REASON if unresolvable else "",
+        )

@@ -144,6 +144,59 @@ def test_mock_patch_assessments_are_independent_copies():
     assert second[0]["availablePatchCountByClassification"].get("critical") != 99
 
 
+ROLE_ASSIGNMENT_KEYS = {
+    "roleAssignmentId",
+    "roleDefinitionName",
+    "principalId",
+    "principalType",
+    "scope",
+}
+
+
+def test_mock_role_assignments_shape_and_coverage():
+    assignments = asyncio.run(MockProvider().list_role_assignments())
+    assert len(assignments) == 4
+    for a in assignments:
+        assert set(a) == ROLE_ASSIGNMENT_KEYS
+        # The assignment id embeds its scope (ARG shape).
+        assert a["roleAssignmentId"].startswith(a["scope"])
+        assert (
+            "/providers/Microsoft.Authorization/roleAssignments/"
+            in (a["roleAssignmentId"])
+        )
+    # ARG capitalizes principal types.
+    assert {a["principalType"] for a in assignments} == {
+        "User",
+        "Group",
+        "ServicePrincipal",
+    }
+
+
+def test_mock_principal_resolution_covers_all_three_outcomes():
+    provider = MockProvider()
+    assignments = asyncio.run(provider.list_role_assignments())
+    ids = [a["principalId"] for a in assignments]
+    resolution = asyncio.run(provider.resolve_principal_existence(ids))
+    # One existing, two positively missing, one unresolved (in neither set).
+    assert len(resolution.existing) == 1
+    assert len(resolution.missing) == 2
+    unresolved = {i.lower() for i in ids} - resolution.existing - resolution.missing
+    assert len(unresolved) == 1
+    assert resolution.unresolved_reason  # the reason is honest, not empty
+
+
+def test_mock_principal_resolution_only_classifies_requested_ids():
+    # getByIds semantics: "missing" means requested-and-not-found; an id we
+    # never asked about must not appear anywhere.
+    provider = MockProvider()
+    resolution = asyncio.run(
+        provider.resolve_principal_existence(["bbbbbbbb-0000-0000-0000-000000000002"])
+    )
+    assert resolution.missing == {"bbbbbbbb-0000-0000-0000-000000000002"}
+    assert resolution.existing == frozenset()
+    assert resolution.unresolved_reason == ""  # nothing unresolved this call
+
+
 def test_mock_returns_independent_copies():
     # Mutating one call's result must not leak into the next.
     first = asyncio.run(MockProvider().list_resources())

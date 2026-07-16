@@ -104,6 +104,60 @@ class PatchStatusResult(TypedDict):
     evidence: str
 
 
+class RoleAssignmentRow(TypedDict):
+    """A role assignment from the ARG ``authorizationresources`` table.
+
+    Mirrors the projection of a ``microsoft.authorization/roleassignments``
+    record (role name joined from ``roledefinitions``). ARG stores only the
+    principal's GUID — it cannot say whether that principal still exists; that
+    is resolved separately (SPEC §1.4).
+    """
+
+    roleAssignmentId: str
+    roleDefinitionName: str
+    principalId: str
+    # ARG capitalizes these: "User" | "Group" | "ServicePrincipal".
+    principalType: str
+    scope: str
+
+
+@dataclass(frozen=True)
+class PrincipalResolution:
+    """Outcome of resolving principal existence against the directory (SPEC §1.4).
+
+    ``existing`` holds (lowercased) ids positively confirmed present;
+    ``missing`` holds ids positively confirmed gone — only a definitive
+    directory not-found lands here, because ``missing`` is what turns an
+    assignment into an ``orphaned`` verdict. A requested id in *neither* set
+    could not be resolved (``unresolved_reason`` says why), which
+    ``find_orphaned_rbac`` reports as ``not_evaluable`` — never as orphaned.
+    """
+
+    existing: frozenset[str] = frozenset()
+    missing: frozenset[str] = frozenset()
+    unresolved_reason: str = ""
+
+
+class RbacResult(TypedDict):
+    """One role-assignment verdict (a ``find_orphaned_rbac`` row; SPEC §1.4).
+
+    ``status`` is ``"orphaned" | "active" | "not_evaluable"`` — ``orphaned``
+    only when the directory positively confirmed the principal is gone.
+    ``source`` is ``"graph"``: the directory is the signal that decides (or
+    would decide) the verdict; ``evidence`` records both steps (the ARG
+    assignment and how existence was — or was not — determined).
+    """
+
+    roleAssignmentId: str
+    roleDefinitionName: str
+    principalId: str
+    principalType: str
+    scope: str
+    status: str  # "orphaned" | "active" | "not_evaluable"
+    source: str  # "graph"
+    evidence: str
+
+
 class QueryResultRow(TypedDict):
     """ARG-shaped projection returned by ``query_resources`` (SPEC §1.2)."""
 
@@ -162,5 +216,25 @@ class Provider(Protocol):
         Backs ``get_patch_status``. A VM absent from this list has no assessment
         data (Update Manager never ran / not onboarded), which the tool reports
         as ``not_evaluable`` rather than ``current`` (SPEC §1.3).
+        """
+        ...
+
+    async def list_role_assignments(self) -> list[RoleAssignmentRow]:
+        """Return role assignments from the ARG ``authorizationresources`` table.
+
+        Backs ``find_orphaned_rbac`` step 1 (SPEC §1.4). Assignment rows alone
+        can never prove an orphan — existence is resolved separately via
+        ``resolve_principal_existence``.
+        """
+        ...
+
+    async def resolve_principal_existence(
+        self, principal_ids: list[str]
+    ) -> PrincipalResolution:
+        """Resolve which principals still exist in the directory (SPEC §1.4 step 2).
+
+        Ids in neither ``existing`` nor ``missing`` could not be resolved and
+        must surface as ``not_evaluable`` — a resolution failure (no Graph
+        permission, directory unreachable) is never treated as an orphan.
         """
         ...

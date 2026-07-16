@@ -20,8 +20,9 @@ from fastmcp import FastMCP
 from compliance import ComplianceResult, run_check_compliance
 from patching import run_get_patch_status
 from providers import get_provider
-from providers.base import PatchStatusResult, QueryResultRow
+from providers.base import PatchStatusResult, QueryResultRow, RbacResult
 from query import run_query_resources
+from rbac import run_find_orphaned_rbac
 
 mcp = FastMCP("azure-compliance-mcp")
 
@@ -151,6 +152,48 @@ async def get_patch_status(
         _provider,
         scope=scope,
         severity=severity,
+        status_filter=status_filter,
+    )
+
+
+@mcp.tool
+async def find_orphaned_rbac(
+    scope: str | None = None,
+    principal_type: Literal["user", "group", "servicePrincipal", "all"] = "all",
+    status_filter: Literal["orphaned", "active", "not_evaluable", "all"] = "orphaned",
+) -> list[RbacResult]:
+    """Find role assignments whose principal no longer exists in the directory.
+
+    Two-step and honest about it: assignments come from the ARG
+    `authorizationresources` table, but ARG stores only the principal's GUID —
+    whether that principal still exists is resolved separately against Entra ID
+    via Microsoft Graph. `orphaned` is a *positive* finding (the directory
+    definitively reported the principal gone). If existence cannot be resolved
+    (no Graph directory-read permission, directory unreachable), the finding is
+    `not_evaluable` with evidence naming the exact reason — never `orphaned` on
+    a guess, since a false orphan invites deleting a live principal's access.
+    Every finding carries `source="graph"` (the verdict-deciding signal).
+
+    Args:
+        scope: Restrict to assignments whose ARG id contains this string
+            (matches a subscription id, resource group, resource name, or
+            assignment GUID).
+        principal_type: Restrict to one principal type ("user", "group",
+            "servicePrincipal") or "all" (default).
+        status_filter: Return only "orphaned" rows (default), only "active",
+            only "not_evaluable", or "all". The default answers "which
+            assignments point at principals that no longer exist?" and
+            excludes "not_evaluable".
+
+    Returns:
+        One row per role assignment, each with `status` ("orphaned" | "active"
+        | "not_evaluable"), `source`, and `evidence` recording both steps (the
+        ARG assignment and how existence was — or was not — determined).
+    """
+    return await run_find_orphaned_rbac(
+        _provider,
+        scope=scope,
+        principal_type=principal_type,
         status_filter=status_filter,
     )
 

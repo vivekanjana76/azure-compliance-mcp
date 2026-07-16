@@ -8,11 +8,12 @@ Run it:
 
     uv run python scripts/demo.py
 
-Four labeled sections, each showing the actual tool call behind it:
+Five labeled sections, each showing the actual tool call behind it:
   1. What's non-compliant?      -> check_compliance()  (default: fail rows)
   2. What can't be evaluated?   -> check_compliance(status_filter="not_evaluable")
   3. Real resources via ARG     -> query_resources()   (ARG-shaped projection)
   4. What needs patching?       -> get_patch_status(status_filter="all")
+  5. Any orphaned RBAC?         -> find_orphaned_rbac(status_filter="all")
 """
 
 from __future__ import annotations
@@ -43,6 +44,9 @@ WHY_WIDTH = 40
 # Section 4 spends columns on Status (13: "not_evaluable") and Pending, so its
 # evidence cap is the tightest: 18+13+7+29 content + borders = exactly 80.
 PATCH_EVIDENCE_WIDTH = 29
+# Section 5: 12+16+13+26 content + borders = exactly 80 ("ServicePrincipal"
+# forces the 16-col principal column).
+RBAC_EVIDENCE_WIDTH = 26
 
 
 def _trim(value: object, width: int) -> str:
@@ -99,6 +103,9 @@ async def main() -> None:
         resources = (await client.call_tool("query_resources", {})).data
         patches = (
             await client.call_tool("get_patch_status", {"status_filter": "all"})
+        ).data
+        rbac = (
+            await client.call_tool("find_orphaned_rbac", {"status_filter": "all"})
         ).data
 
     # 1. What's actively non-compliant? (the default view)
@@ -162,7 +169,33 @@ async def main() -> None:
     not_evaluable_patches = [r for r in patches if r.status == "not_evaluable"]
     print(
         f"  → {len(not_evaluable_patches)} VMs not evaluable "
-        "(deallocated / never assessed): pending is null, not 0.\n"
+        "(deallocated / never assessed): pending is null, not 0."
+    )
+
+    # 5. Orphaned RBAC — "orphaned" only on a positive directory not-found.
+    _section(
+        5,
+        "Any orphaned RBAC?",
+        'find_orphaned_rbac(status_filter="all")',
+        'default: "orphaned" only',
+    )
+    _render_table(
+        ["Role", "Principal", "Status", "Evidence"],
+        [
+            [
+                r.roleDefinitionName,
+                r.principalType,
+                r.status,
+                _trim(r.evidence, RBAC_EVIDENCE_WIDTH),
+            ]
+            for r in rbac
+        ],
+        caps=[12, 16, 13, RBAC_EVIDENCE_WIDTH],
+    )
+    orphaned = [r for r in rbac if r.status == "orphaned"]
+    print(
+        f"  → {len(orphaned)} orphaned (directory-confirmed); "
+        "unresolvable is never orphaned.\n"
     )
 
 
