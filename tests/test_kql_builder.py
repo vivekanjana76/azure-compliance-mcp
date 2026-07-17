@@ -8,9 +8,12 @@ from providers.live import (
     _GUEST_CONFIG_CATEGORY,
     _PATCH_ASSESSMENT_TYPE,
     _PROJECT,
+    _ROLE_ASSIGNMENT_TYPE,
+    _ROLE_DEFINITION_TYPE,
     _build_guest_config_query,
     _build_patch_assessment_query,
     _build_query,
+    _build_role_assignments_query,
     _kql_str,
 )
 
@@ -106,6 +109,30 @@ def test_build_patch_assessment_query_targets_patchassessmentresources():
         assert col in q
     # vmId is the owning VM's id: the assessment id trimmed at the child segment.
     assert 'split(tolower(id), "/patchassessmentresults/")[0]' in q
+
+
+def test_build_role_assignments_query_targets_authorizationresources():
+    q = _build_role_assignments_query()
+    lines = q.splitlines()
+    # Reads the authorizationresources table, filtered to role assignments.
+    assert lines[0] == "authorizationresources"
+    assert f"| where type =~ {_kql_str(_ROLE_ASSIGNMENT_TYPE)}" in lines
+    # Role names are joined (leftouter: a missing definition never drops an
+    # assignment) from the roledefinitions rows in the same table.
+    assert "| join kind=leftouter (" in lines
+    assert f"    | where type =~ {_kql_str(_ROLE_DEFINITION_TYPE)}" in lines
+    # Both type literals are escaped via _kql_str (same discipline).
+    assert _kql_str(_ROLE_ASSIGNMENT_TYPE) in q
+    assert _kql_str(_ROLE_DEFINITION_TYPE) in q
+    # Projects the flat RoleAssignmentRow columns _to_role_assignment_row reads.
+    for col in (
+        "roleAssignmentId",
+        "roleDefinitionName",
+        "principalId",
+        "principalType",
+        "scope",
+    ):
+        assert col in q
 
 
 def test_build_query_is_injection_safe():

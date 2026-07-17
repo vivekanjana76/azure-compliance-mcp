@@ -18,6 +18,7 @@ from compliance import run_check_compliance
 from patching import run_get_patch_status
 from providers.factory import get_provider
 from query import run_query_resources
+from rbac import run_find_orphaned_rbac
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_LIVE_TESTS") != "1",
@@ -112,6 +113,43 @@ def test_live_get_patch_status_never_fabricates_current():
             assert row["evidence"]
         else:
             assert isinstance(row["pendingUpdateCount"], int)
+
+
+ROLE_ASSIGNMENT_KEYS = {
+    "roleAssignmentId",
+    "roleDefinitionName",
+    "principalId",
+    "principalType",
+    "scope",
+}
+
+
+def test_live_role_assignments_are_arg_shaped():
+    # authorizationresources is read-only; only shape is asserted.
+    provider = get_provider("live")
+    rows = asyncio.run(provider.list_role_assignments())
+    for row in rows:
+        assert set(row) == ROLE_ASSIGNMENT_KEYS
+        assert "/providers/microsoft.authorization/roleassignments/" in (
+            row["roleAssignmentId"].lower()
+        )
+
+
+def test_live_find_orphaned_rbac_never_guesses():
+    # In a personal tenant DefaultAzureCredential commonly lacks Graph
+    # directory-read permission — every row then being not_evaluable (with the
+    # reason in evidence) is the honest, expected outcome, and NO row may be
+    # orphaned without a positive directory not-found.
+    provider = get_provider("live")
+    rows = asyncio.run(run_find_orphaned_rbac(provider, status_filter="all"))
+    for row in rows:
+        assert row["source"] == "graph"
+        assert row["status"] in {"orphaned", "active", "not_evaluable"}
+        assert "authorizationresources" in row["evidence"]
+        if row["status"] == "orphaned":
+            assert "not found in the directory" in row["evidence"]
+        if row["status"] == "not_evaluable":
+            assert "could not resolve principal existence" in row["evidence"]
 
 
 def test_live_check_compliance_guest_config_never_silently_passes():
