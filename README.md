@@ -17,7 +17,7 @@ Most tooling collapses "compliant", "non-compliant", and "couldn't tell" into a 
 
 - **`fail`** — positive evidence a protection is absent (e.g. `encryptionAtHost = false`). Actionable; shows up in the default view.
 - **`not_evaluable`** — the signal genuinely isn't in the data (e.g. no guest-config policy assigned). Surfaced explicitly, never as a pass.
-- **`source`** — every finding records its provenance: `arg` | `azure_policy` | `defender`.
+- **`source`** — every finding records the signal that decided its verdict: `arg` | `azure_policy` | `graph` | `defender`.
 
 ## Quickstart
 
@@ -45,11 +45,12 @@ Tools depend only on a `Provider` **protocol**, never on a concrete data source 
 
 ```mermaid
 flowchart LR
-    Agent["LLM agent / MCP client"] -->|stdio · HTTP| Server["FastMCP server\n(check_compliance, query_resources)"]
+    Agent["LLM agent / MCP client"] -->|stdio · HTTP| Server["FastMCP server\n(5 read-only tools)"]
     Server --> Protocol["Provider protocol\n(read-only)"]
     Protocol -->|--mode mock| Mock["MockProvider\nseeded ARG-shaped data"]
     Protocol -->|--mode live| Live["LiveProvider\nDefaultAzureCredential"]
-    Live -->|injection-safe KQL| ARG[("Azure Resource Graph\nresources · policyresources")]
+    Live -->|injection-safe KQL| ARG[("Azure Resource Graph\nresources · policyresources ·\npatchassessmentresources · authorizationresources")]
+    Live -->|getByIds| Graph[("Microsoft Graph\nprincipal existence")]
 ```
 
 **Controls** (`check_compliance` evaluates five):
@@ -61,6 +62,15 @@ flowchart LR
 | `public_network_access` | `arg` | `resources.properties.publicNetworkAccess` |
 | `disk_encryption` | `arg` | `securityProfile.encryptionAtHost` — host-level only; OFF ⇒ `fail`, ADE not assessed |
 | `guest_config_extension` | `azure_policy` | `policyresources` guest-config states; no data ⇒ `not_evaluable` |
+
+**Tools** (5 of a 5–6 budget):
+
+| tool | source | honest behavior |
+|---|---|---|
+| `check_compliance` | `arg` / `azure_policy` | the five controls above; unmeasurable signal ⇒ `not_evaluable`, never a fake pass |
+| `query_resources` | `arg` | read-only projection with filters pushed into KQL |
+| `get_patch_status` | `arg` | Update Manager assessments from `patchassessmentresources`; deallocated VM or no assessment data ⇒ `not_evaluable` with `pendingUpdateCount: null` (unknown ≠ 0), never a fake "current" |
+| `find_orphaned_rbac` | `graph` | assignments from ARG `authorizationresources`, principal existence resolved via Microsoft Graph; `orphaned` only on a positive directory not-found — unresolvable (no `Directory.Read.All`) ⇒ `not_evaluable`, **never** orphaned on a guess |
 
 **Transports:** `stdio` (default, local) and Streamable HTTP (remote, intended behind OAuth 2.1). In stdio mode stdout is reserved for the protocol — logging goes to stderr only.
 
@@ -77,12 +87,10 @@ See [`SPEC.md`](./SPEC.md) for the full tool contracts.
 
 ## Status & roadmap
 
-**v0.2.0** — `check_compliance` and `query_resources` shipped (mock + live), honest `not_evaluable`/`source` model, KQL pushdown, CI on every PR.
+**v0.3.0** — `check_compliance`, `query_resources`, `get_patch_status`, and `find_orphaned_rbac` shipped (mock + live), honest `not_evaluable`/`source` model across all of them, KQL pushdown, CI on every PR.
 
 Next:
 
-- [ ] `get_patch_status` — patch/update assessment across VMs
-- [ ] `find_orphaned_rbac` — role assignments pointing at deleted principals
 - [ ] `summarize_health` — rolled-up infra-health summary
 - [ ] evals — task-level evaluation of agent answers over the mock dataset
 
