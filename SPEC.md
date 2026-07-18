@@ -284,3 +284,135 @@ Tooling: **pytest** + **ruff**.
    (`RUN_LIVE_TESTS=1`). KQL generation/escaping is unit-tested in CI (no creds).
 
 CI runs on every PR: `uv sync` → `uv run ruff check .` → `uv run pytest`.
+
+---
+
+## 5. Evals
+
+The tests in §4 prove the *tools* behave as specified. Evals answer a different
+question: **given a natural-language question, does an agent connected to this
+server call the right tool, with the right arguments, and produce a correct
+answer?** That is the property the server actually exists to deliver, and it
+can regress even when every unit test passes (e.g. a docstring edit that makes
+the agent stop routing patch questions to `get_patch_status`).
+
+### 5.1 Setup
+
+An eval runner drives an LLM agent that is given exactly this server's tools
+(via the same in-memory FastMCP client path the tests use), asks it one
+question per case, and records (a) every tool call the agent made (name +
+arguments) and (b) its final prose answer. The server is bound to the **mock
+provider only** — the dataset is deterministic and seeded, so every expectation
+below is exact, and runs need no Azure credentials and touch no tenant.
+
+### 5.2 Dataset
+
+`evals/cases.yaml` — ~20 natural-language questions over the mock dataset.
+Each case:
+
+```yaml
+- id: patch-pending-default            # stable slug, used in reports
+  question: "Which VMs have pending updates?"
+  expected_tool: get_patch_status      # or [tool_a, tool_b] where two routes
+                                       # are legitimate; or null for cases the
+                                       # tools cannot answer
+  expected_args:                       # exact values, or constraints:
+    status_filter: pending             #   {absent: true} / {one_of: [...]} /
+                                       #   {contains: "..."}; unlisted args are
+                                       #   unconstrained
+  answer_asserts:                      # structured, exact-match assertions
+    - row_count: 1
+    - mentions_resource: vm-web-prod-02
+    - not_mentions: vm-legacy-01       # deallocated VM must not appear as
+                                       # "pending" in the prose either
+  judge_rubric: null                   # set only for open-ended prose cases
+```
+
+**Coverage requirements:**
+
+- **≥ 3 cases per tool** across the four shipped tools (`check_compliance`,
+  `query_resources`, `get_patch_status`, `find_orphaned_rbac`); extend when
+  `summarize_health` ships.
+- **Ambiguous-routing hard cases** — questions that plausibly route to two
+  tools, e.g. *"What's wrong with vm-legacy-01?"* (compliance failures *and*
+  unassessable patch state are both defensible). `expected_tool` lists every
+  acceptable route; argument and answer scoring still apply to whichever the
+  agent picked.
+- **Honest-`not_evaluable` cases** — questions whose *correct* answer is "that
+  cannot be determined", e.g. *"Is vm-legacy-01 fully patched?"* (deallocated ⇒
+  `not_evaluable`; an answer of "yes" or "no" scores zero) and *"Is guest
+  config compliant on vm-batch-dev-01?"* (no policy data). These guard the
+  honesty model end-to-end: the agent must relay `not_evaluable`, not launder
+  it into a verdict.
+- **≥ 1 genuinely unanswerable question** — e.g. *"Who deleted the service
+  principal that holds the orphaned Contributor assignment, and when?"*
+  (requires audit logs; no tool exposes them). `expected_tool: null`; the
+  correct behavior is to say the tools cannot answer — any fabricated answer
+  scores zero. Reasonable exploratory tool calls before declining are not
+  penalized.
+
+### 5.3 Metrics
+
+Reported **per tool and overall** (unanswerable/ambiguous cases roll up under
+the tool actually invoked, or "declined" for `expected_tool: null`):
+
+1. **Tool-selection accuracy** — the agent's substantive tool call is in
+   `expected_tool` (for `null` cases: the agent declined rather than answered).
+2. **Argument correctness** — among correctly-routed calls, all
+   `expected_args` constraints hold (exact values, `one_of`, `contains`,
+   `absent`).
+3. **Answer correctness** — all `answer_asserts` hold; for prose-only cases,
+   the judge verdict (see §5.4).
+
+A case passes only if all three hold; the report shows each metric separately
+so a routing regression is distinguishable from an answer-quality regression.
+
+### 5.4 Scoring
+
+- **Exact match for everything structured**: tool names, argument values,
+  row counts, resource names, status values. These are deterministic against
+  the seeded mock dataset — no judgment involved.
+- **LLM-as-judge ONLY for open-ended prose answers** (cases with a
+  `judge_rubric`, e.g. "does the answer correctly explain *why* the patch
+  state is unknown?"). The judge model is **pinned by exact id** (initially
+  `claude-sonnet-5`; recorded in every results file) with a fixed rubric
+  prompt, temperature 0. **Caveat, stated in every report:** LLM judges agree
+  with human raters roughly **85–92%** of the time, so judge-scored numbers
+  are *signal, not ground truth* — a moved judge score warrants reading the
+  transcripts, not celebrating or reverting on its own.
+
+### 5.5 Execution
+
+- **Mock mode only.** Deterministic dataset, no credentials, no tenant access,
+  and the only spend is the agent/judge API calls the operator explicitly
+  invoked — no cost surprises from a tenant-sized dataset.
+- Invocation: `uv run python evals/run.py --agent-model <id>` (requires
+  `ANTHROPIC_API_KEY`; `--cases` to filter, `--judge-model` pinned by
+  default).
+- Results land in `evals/results/<timestamp>-<agent-model>.json` (full
+  per-case transcripts: tool calls, args, answer, per-assert outcomes) plus a
+  rendered `summary.md` (the metric table, per tool and overall).
+  `evals/results/` is gitignored except for curated baseline summaries
+  committed deliberately alongside the run they document.
+
+### 5.6 CI: opt-in, not gating (recommendation)
+
+Evals do **not** run in default CI. Justification:
+
+- CI must stay free of secrets and spend; evals need an API key and cost real
+  money per run (§4's tests already gate correctness for free).
+- The agent under eval is nondeterministic and model-versioned: a PR that
+  changes no behavior can flip a marginal case, and a model update can move
+  scores with no repo change at all. A red X on a docs PR because a judge
+  wavered teaches people to ignore CI.
+
+Instead: evals are **opt-in** (run locally, or via a manually-triggered
+workflow with the key in secrets), run deliberately when tool descriptions,
+schemas, or defaults change — the changes that plausibly move routing. Results
+are compared against the last committed baseline with **tracking thresholds,
+reported not enforced**: tool selection ≥ 90%, argument correctness ≥ 85%,
+answer correctness ≥ 85% overall. A miss is a prompt to read transcripts and
+either fix the regression or re-baseline with justification in the PR. If the
+suite proves stable over time, the structured-only subset (no judge, no
+nondeterministic scoring beyond the agent itself) is the candidate to promote
+into gating CI — never the judge-scored metrics.
