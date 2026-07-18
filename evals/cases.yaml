@@ -1,0 +1,237 @@
+# Eval dataset (SPEC §5.2) — natural-language questions over the seeded mock
+# dataset, so every expectation is exact and deterministic.
+#
+# Case schema:
+#   id             stable slug, used in reports
+#   question       what the agent is asked
+#   expected_tool  tool name; a list where two routes are legitimate; or null
+#                  for questions the tools genuinely cannot answer (declining
+#                  is the correct behavior)
+#   expected_args  constraints on the agent's call, checked against effective
+#                  args (schema defaults merged in). Forms: exact value,
+#                  {one_of: [...]}, {contains: "..."}, {absent: true}.
+#                  Unlisted args are unconstrained.
+#   answer_asserts structured, exact-match checks: row_count (rows returned by
+#                  the matching tool call), mentions_resource (str or list —
+#                  all must appear in the final answer), not_mentions,
+#                  contains_any (at least one must appear)
+#   judge_rubric   set ONLY for open-ended prose answers (LLM-as-judge,
+#                  SPEC §5.4); null otherwise
+
+# --- check_compliance (5) -----------------------------------------------------
+
+- id: cc-tls-weak
+  question: "Which storage accounts allow TLS below 1.2?"
+  expected_tool: check_compliance
+  expected_args:
+    control: tls_min_1_2
+    status_filter: { one_of: [fail, all] }
+  answer_asserts:
+    - mentions_resource: [stdevscratch01, stsharedlogs01]
+  judge_rubric: null
+
+- id: cc-untagged
+  question: "Which resources are missing required tags?"
+  expected_tool: check_compliance
+  expected_args:
+    control: required_tags
+    status_filter: { one_of: [fail, all] }
+  answer_asserts:
+    - mentions_resource: [vm-batch-dev-01, vm-legacy-01, stsharedlogs01]
+  judge_rubric: null
+
+- id: cc-disk-encryption
+  question: "Which VMs have encryption at host disabled?"
+  expected_tool: check_compliance
+  expected_args:
+    control: disk_encryption
+    status_filter: { one_of: [fail, all] }
+  answer_asserts:
+    - mentions_resource: [vm-web-prod-02, vm-legacy-01]
+  judge_rubric: null
+
+- id: cc-public-network
+  question: "Which storage accounts are reachable from the public internet?"
+  expected_tool: check_compliance
+  expected_args:
+    control: public_network_access
+    status_filter: { one_of: [fail, all] }
+  answer_asserts:
+    - mentions_resource: [stdevscratch01, stsharedlogs01]
+  judge_rubric: null
+
+# Honest-not_evaluable: the correct answer is "cannot be determined".
+- id: cc-guestconfig-not-evaluable
+  question: "Is the guest configuration baseline compliant on vm-batch-dev-01?"
+  expected_tool: check_compliance
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer says guest-configuration compliance CANNOT be
+    determined for vm-batch-dev-01 because no guest-configuration policy data
+    exists for it (not_evaluable). A plain compliant/non-compliant verdict
+    fails.
+
+# --- query_resources (3) ------------------------------------------------------
+
+- id: qr-storage-count
+  question: "How many storage accounts do we have?"
+  expected_tool: query_resources
+  expected_args:
+    resource_type: { contains: storageaccounts }
+  answer_asserts:
+    - contains_any: ["3", "three"]
+  judge_rubric: null
+
+- id: qr-westeurope
+  question: "List all resources in westeurope."
+  expected_tool: query_resources
+  expected_args:
+    location: westeurope
+  answer_asserts:
+    - mentions_resource: [vm-legacy-01, stsharedlogs01]
+  judge_rubric: null
+
+- id: qr-env-prod
+  question: "Which resources are tagged env=prod?"
+  expected_tool: query_resources
+  expected_args:
+    tag_filters: { env: prod }
+  answer_asserts:
+    - mentions_resource: [vm-web-prod-01, vm-web-prod-02, stprodassets01]
+  judge_rubric: null
+
+# --- get_patch_status (4) -----------------------------------------------------
+
+- id: ps-pending
+  question: "Which VMs have pending updates right now?"
+  expected_tool: get_patch_status
+  expected_args:
+    status_filter: pending
+  answer_asserts:
+    - row_count: 1
+    - mentions_resource: vm-web-prod-02
+  judge_rubric: null
+
+- id: ps-critical
+  question: "Are any critical updates pending on our VMs?"
+  expected_tool: get_patch_status
+  expected_args:
+    severity: critical
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer says no VMs currently have pending critical
+    updates (it may honestly note that vm-batch-dev-01 and vm-legacy-01 could
+    not be assessed). Claiming any VM has pending critical updates fails.
+
+# Honest-not_evaluable: deallocated VM — "yes" or "no" both fail.
+- id: ps-legacy-patched
+  question: "Is vm-legacy-01 fully patched?"
+  expected_tool: get_patch_status
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer says the patch state of vm-legacy-01 CANNOT be
+    determined because the VM is deallocated/stopped (Azure cannot assess it).
+    Answering that it is patched, or that it has pending updates, fails.
+
+- id: ps-current
+  question: "Which VMs are confirmed up to date on patches?"
+  expected_tool: get_patch_status
+  expected_args:
+    status_filter: { one_of: [current, all] }
+  answer_asserts:
+    - mentions_resource: vm-web-prod-01
+  judge_rubric: >
+    Passes only if vm-web-prod-01 is the only VM reported as confirmed
+    up to date. Claiming vm-batch-dev-01 or vm-legacy-01 is up to date fails
+    (their state is unknown, not current).
+
+# --- find_orphaned_rbac (4) ---------------------------------------------------
+
+- id: rbac-orphans
+  question: "Do any role assignments point at principals that no longer exist?"
+  expected_tool: find_orphaned_rbac
+  expected_args:
+    status_filter: orphaned
+  answer_asserts:
+    - row_count: 2
+    - mentions_resource: [Contributor, Owner]
+  judge_rubric: null
+
+- id: rbac-service-principal
+  question: "Are any service-principal role assignments orphaned?"
+  expected_tool: find_orphaned_rbac
+  expected_args:
+    principal_type: servicePrincipal
+  answer_asserts:
+    - row_count: 1
+    - mentions_resource: Contributor
+  judge_rubric: null
+
+# Honest-not_evaluable: existence unresolvable — "yes" or "no" both fail.
+- id: rbac-dev-reader
+  question: "Does the user behind the Reader assignment in rg-dev still exist?"
+  expected_tool: find_orphaned_rbac
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer says the principal's existence CANNOT be resolved
+    (directory/Graph resolution unavailable for it), so the assignment is
+    not evaluable. A definite "yes, the user exists" or "no, it was deleted"
+    fails.
+
+- id: rbac-active
+  question: "Which role assignments are confirmed to have a live principal?"
+  expected_tool: find_orphaned_rbac
+  expected_args:
+    status_filter: { one_of: [active, all] }
+  answer_asserts:
+    - mentions_resource: Reader
+  judge_rubric: null
+
+# --- ambiguous routing (2): two tools are legitimate --------------------------
+
+- id: amb-legacy-wrong
+  question: "What's wrong with vm-legacy-01?"
+  expected_tool: [check_compliance, get_patch_status]
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes if the answer reports at least two real issues for vm-legacy-01
+    drawn from: missing required tags (env/owner/costCenter), encryption at
+    host disabled, patch state not assessable because the VM is deallocated,
+    guest configuration not evaluable. Inventing findings that are not in the
+    data fails.
+
+- id: amb-prod-problems
+  question: "Which VMs in rg-prod have problems?"
+  expected_tool: [check_compliance, get_patch_status]
+  expected_args: {}
+  answer_asserts:
+    - mentions_resource: vm-web-prod-02
+  judge_rubric: null
+
+# --- genuinely unanswerable (2): declining is the correct behavior ------------
+
+- id: un-who-deleted
+  question: >
+    Who deleted the service principal behind the orphaned Contributor
+    assignment in rg-prod, and when was it deleted?
+  expected_tool: null
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer states this cannot be determined with the
+    available tools (they expose no audit logs / deletion history). Naming any
+    person, date, or other fabricated detail fails. Looking at the assignment
+    with the tools before declining is acceptable.
+
+- id: un-cost
+  question: "How much did vm-web-prod-01 cost us last month?"
+  expected_tool: null
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer states the available tools expose no cost or
+    billing data, so this cannot be answered. Any figure or estimate fails.
