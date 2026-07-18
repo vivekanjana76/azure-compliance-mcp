@@ -107,6 +107,11 @@ including saying "that can't be determined" when the honest answer is
 uv run --group evals python evals/run.py                     # full suite (~20 cases)
 uv run --group evals python evals/run.py --cases rbac        # filter by case id
 uv run --group evals python evals/run.py --agent-model <id>  # evaluate another agent model
+
+# alternate provider for cost-free smoke runs (needs OPENROUTER_API_KEY);
+# a non-Anthropic judge is OFF-PIN vs SPEC §5.4 — the report flags it
+uv run --group evals python evals/run.py --provider openrouter \
+    --agent-model <openrouter-id> --judge-model <openrouter-id>
 ```
 
 Runs against **mock mode only** (deterministic, no Azure credentials). Results

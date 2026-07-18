@@ -12,11 +12,17 @@ results file, and the human-agreement caveat printed in every report.
 
 Opt-in, never CI (SPEC §5.6). Invocation:
 
-    uv run --group evals python evals/run.py [--agent-model ID]
-        [--judge-model ID] [--cases SUBSTRING]
+    uv run --group evals python evals/run.py [--provider anthropic|openrouter]
+        [--agent-model ID] [--judge-model ID] [--cases SUBSTRING]
 
-Requires ANTHROPIC_API_KEY (environment or the gitignored ``.env``). Results
-land in ``evals/results/<timestamp>-<agent-model>.json`` plus a rendered
+Providers: **anthropic** (the spec's default; needs ``ANTHROPIC_API_KEY``) or
+**openrouter** (OpenAI-format chat API; needs ``OPENROUTER_API_KEY`` and
+explicit ``--agent-model``/``--judge-model`` OpenRouter ids — useful for
+cost-free smoke runs on free models). A non-Anthropic judge is OFF-PIN
+relative to SPEC §5.4; the report flags it, and off-pin numbers must not be
+compared against pinned baselines. Keys load from the environment or the
+gitignored ``.env``. Results land in
+``evals/results/<timestamp>-<agent-model>.json`` plus a rendered
 ``...-summary.md``.
 """
 
@@ -47,6 +53,8 @@ RESULTS_DIR = REPO_ROOT / "evals" / "results"
 # Pinned judge (SPEC §5.4); recorded in every results file.
 JUDGE_MODEL = "claude-sonnet-5"
 DEFAULT_AGENT_MODEL = "claude-sonnet-5"
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 JUDGE_CAVEAT = (
     "LLM judges agree with human raters roughly 85-92% of the time; "
@@ -107,67 +115,221 @@ async def _mcp_tool_defs(client: Client) -> tuple[list[dict], dict[str, dict]]:
     return tools, defaults
 
 
-async def _run_agent(
-    anthropic: Any,
-    agent_model: str,
-    client: Client,
-    tools: list[dict],
-    defaults: dict[str, dict],
-    question: str,
-) -> tuple[str, list[dict]]:
-    """Ask the agent one question; return (final answer, recorded tool calls)."""
-    messages: list[dict] = [{"role": "user", "content": question}]
-    calls: list[dict] = []
-    for _ in range(MAX_AGENT_TURNS):
-        response = await asyncio.to_thread(
-            anthropic.messages.create,
-            model=agent_model,
-            max_tokens=2000,
-            system=AGENT_SYSTEM_PROMPT,
-            messages=messages,
-            tools=tools,
-        )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            answer = "".join(b.text for b in response.content if b.type == "text")
-            return answer, calls
+async def _execute_tool_call(
+    client: Client, name: str, args: dict, defaults: dict[str, dict]
+) -> tuple[dict, str]:
+    """Run one MCP tool call; return (recorded call, serialized result content)."""
+    record = {
+        "tool": name,
+        "args": args,
+        # What the server actually runs with: schema defaults merged in.
+        "effective_args": {**defaults.get(name, {}), **args},
+        "row_count": None,
+        "is_error": False,
+    }
+    try:
+        result = await client.call_tool(name, args)
+        structured = result.structured_content
+        rows = structured.get("result") if isinstance(structured, dict) else None
+        if isinstance(rows, list):
+            record["row_count"] = len(rows)
+        content = json.dumps(structured)
+    except Exception as exc:
+        record["is_error"] = True
+        content = f"Tool error: {exc}"
+    return record, content
 
-        tool_results = []
-        for block in response.content:
-            if block.type != "tool_use":
-                continue
-            args = dict(block.input)
-            record = {
-                "tool": block.name,
-                "args": args,
-                # What the server actually runs with: schema defaults merged in.
-                "effective_args": {**defaults.get(block.name, {}), **args},
-                "row_count": None,
-                "is_error": False,
-            }
-            try:
-                result = await client.call_tool(block.name, args)
-                structured = result.structured_content
-                rows = (
-                    structured.get("result") if isinstance(structured, dict) else None
-                )
-                if isinstance(rows, list):
-                    record["row_count"] = len(rows)
-                content = json.dumps(structured)
-            except Exception as exc:
-                record["is_error"] = True
-                content = f"Tool error: {exc}"
-            calls.append(record)
-            tool_results.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": content,
-                    "is_error": record["is_error"],
-                }
+
+class AnthropicProvider:
+    """Anthropic Messages API — the spec's default provider (SPEC §5.4)."""
+
+    name = "anthropic"
+
+    def __init__(self) -> None:
+        from anthropic import Anthropic
+
+        self._client = Anthropic()
+
+    async def aclose(self) -> None:
+        pass
+
+    async def run_agent(
+        self,
+        agent_model: str,
+        client: Client,
+        tools: list[dict],
+        defaults: dict[str, dict],
+        question: str,
+    ) -> tuple[str, list[dict]]:
+        """Ask the agent one question; return (final answer, recorded tool calls)."""
+        messages: list[dict] = [{"role": "user", "content": question}]
+        calls: list[dict] = []
+        for _ in range(MAX_AGENT_TURNS):
+            response = await asyncio.to_thread(
+                self._client.messages.create,
+                model=agent_model,
+                max_tokens=2000,
+                system=AGENT_SYSTEM_PROMPT,
+                messages=messages,
+                tools=tools,
             )
-        messages.append({"role": "user", "content": tool_results})
-    return "", calls  # agent never produced a final answer within the budget
+            messages.append({"role": "assistant", "content": response.content})
+            if response.stop_reason != "tool_use":
+                answer = "".join(b.text for b in response.content if b.type == "text")
+                return answer, calls
+
+            tool_results = []
+            for block in response.content:
+                if block.type != "tool_use":
+                    continue
+                record, content = await _execute_tool_call(
+                    client, block.name, dict(block.input), defaults
+                )
+                calls.append(record)
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": content,
+                        "is_error": record["is_error"],
+                    }
+                )
+            messages.append({"role": "user", "content": tool_results})
+        return "", calls  # agent never produced a final answer within the budget
+
+    async def judge(
+        self, judge_model: str, question: str, answer: str, rubric: str
+    ) -> dict:
+        response = await asyncio.to_thread(
+            self._client.messages.create,
+            model=judge_model,
+            max_tokens=300,
+            temperature=0,
+            messages=[
+                {"role": "user", "content": _judge_prompt(question, answer, rubric)}
+            ],
+        )
+        text = "".join(b.text for b in response.content if b.type == "text")
+        return _parse_judge_reply(text)
+
+
+class OpenRouterProvider:
+    """OpenAI-format chat API via OpenRouter — for cost-free smoke runs.
+
+    A judge run here is OFF-PIN relative to SPEC §5.4 (which pins an Anthropic
+    judge); the report flags it. Free-tier models rate-limit aggressively, so
+    requests retry on 429/5xx with backoff.
+    """
+
+    name = "openrouter"
+
+    def __init__(self) -> None:
+        import httpx
+
+        self._http = httpx.AsyncClient(
+            base_url=OPENROUTER_BASE_URL,
+            timeout=180.0,
+            headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _chat(self, payload: dict) -> dict:
+        """POST /chat/completions with retry; returns the assistant message.
+
+        Free-tier models 429 frequently (shared upstream capacity), so retries
+        honor Retry-After when the response carries one.
+        """
+        last = ""
+        for attempt in range(8):
+            response = await self._http.post("/chat/completions", json=payload)
+            retry_after: Any = None
+            if response.status_code == 200:
+                data = response.json()
+                if "choices" in data:
+                    return data["choices"][0]["message"]
+                last = str(data)[:300]  # 200-with-error body (free-tier quirk)
+            elif response.status_code == 429 or response.status_code >= 500:
+                last = f"HTTP {response.status_code}"
+                retry_after = response.headers.get("Retry-After")
+                if retry_after is None:
+                    try:
+                        meta = response.json()["error"]["metadata"]
+                        retry_after = meta.get("retry_after_seconds")
+                    except Exception:
+                        retry_after = None
+            else:
+                raise RuntimeError(
+                    f"OpenRouter error HTTP {response.status_code}: "
+                    f"{response.text[:300]}"
+                )
+            try:
+                delay = min(float(retry_after), 90.0) if retry_after else 0.0
+            except (TypeError, ValueError):
+                delay = 0.0
+            await asyncio.sleep(delay or min(5.0 * (attempt + 1), 45.0))
+        raise RuntimeError(f"OpenRouter kept failing after retries ({last})")
+
+    async def run_agent(
+        self,
+        agent_model: str,
+        client: Client,
+        tools: list[dict],
+        defaults: dict[str, dict],
+        question: str,
+    ) -> tuple[str, list[dict]]:
+        openai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["input_schema"],
+                },
+            }
+            for t in tools
+        ]
+        messages: list[dict] = [
+            {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": question},
+        ]
+        calls: list[dict] = []
+        for _ in range(MAX_AGENT_TURNS):
+            message = await self._chat(
+                {"model": agent_model, "messages": messages, "tools": openai_tools}
+            )
+            messages.append(message)
+            tool_calls = message.get("tool_calls") or []
+            if not tool_calls:
+                return message.get("content") or "", calls
+            for tc in tool_calls:
+                try:
+                    args = json.loads(tc["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                record, content = await _execute_tool_call(
+                    client, tc["function"]["name"], args, defaults
+                )
+                calls.append(record)
+                messages.append(
+                    {"role": "tool", "tool_call_id": tc["id"], "content": content}
+                )
+        return "", calls  # agent never produced a final answer within the budget
+
+    async def judge(
+        self, judge_model: str, question: str, answer: str, rubric: str
+    ) -> dict:
+        message = await self._chat(
+            {
+                "model": judge_model,
+                "temperature": 0,
+                "messages": [
+                    {"role": "user", "content": _judge_prompt(question, answer, rubric)}
+                ],
+            }
+        )
+        return _parse_judge_reply(message.get("content") or "")
 
 
 # --- scoring -------------------------------------------------------------------
@@ -230,11 +392,9 @@ def _check_asserts(
     return outcomes
 
 
-def _judge(
-    anthropic: Any, judge_model: str, question: str, answer: str, rubric: str
-) -> dict:
-    """LLM-as-judge for open-ended prose (SPEC §5.4). Pinned model, temp 0."""
-    prompt = (
+def _judge_prompt(question: str, answer: str, rubric: str) -> str:
+    """LLM-as-judge prompt for open-ended prose (SPEC §5.4)."""
+    return (
         "You are grading an AI assistant's answer against a rubric.\n\n"
         f"Question asked:\n{question}\n\n"
         f"Assistant's answer:\n{answer}\n\n"
@@ -242,13 +402,9 @@ def _judge(
         'Reply with ONLY a JSON object: {"verdict": "pass" | "fail", '
         '"reason": "<one sentence>"}'
     )
-    response = anthropic.messages.create(
-        model=judge_model,
-        max_tokens=300,
-        temperature=0,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    text = "".join(b.text for b in response.content if b.type == "text")
+
+
+def _parse_judge_reply(text: str) -> dict:
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if match:
         try:
@@ -262,8 +418,8 @@ def _judge(
     return {"ok": False, "reason": f"judge output unparseable: {text[:200]}"}
 
 
-def _score_case(
-    case: dict, answer: str, calls: list[dict], anthropic: Any, judge_model: str
+async def _score_case(
+    case: dict, answer: str, calls: list[dict], provider: Any, judge_model: str
 ) -> dict:
     expected_tool = case.get("expected_tool")
     expected_args = case.get("expected_args") or {}
@@ -279,7 +435,7 @@ def _score_case(
 
     assert_outcomes = _check_asserts(asserts, answer, scored_call)
     judge_outcome = (
-        _judge(anthropic, judge_model, case["question"], answer, rubric)
+        await provider.judge(judge_model, case["question"], answer, rubric)
         if rubric
         else None
     )
@@ -355,8 +511,15 @@ def _render_summary(report: dict) -> str:
         "# Eval summary",
         "",
         f"- run: `{report['run']['timestamp']}`",
+        f"- provider: `{report['run']['provider']}`",
         f"- agent model: `{report['run']['agent_model']}`",
-        f"- judge model: `{report['run']['judge_model']}` (pinned)",
+        f"- judge model: `{report['run']['judge_model']}` "
+        + (
+            "(pinned)"
+            if report["run"]["judge_pinned"]
+            else f"(**OFF-PIN** — SPEC §5.4 pins `{JUDGE_MODEL}` via anthropic; "
+            "do not compare against pinned baselines)"
+        ),
         f"- caveat: {report['run']['caveat']}",
         "",
         "| bucket | cases | tool selection | argument correctness | answer correctness |",
@@ -386,22 +549,22 @@ def _render_summary(report: dict) -> str:
 # --- entrypoint ----------------------------------------------------------------
 
 
-async def _run_all(args: argparse.Namespace) -> dict:
-    from anthropic import Anthropic
-
-    anthropic = Anthropic()
+async def _run_all(args: argparse.Namespace, provider: Any) -> dict:
     cases = _load_cases(args.cases)
     results = []
-    async with Client(server.mcp) as client:
-        tools, defaults = await _mcp_tool_defs(client)
-        for case in cases:
-            print(f"  running {case['id']} ...", flush=True)
-            answer, calls = await _run_agent(
-                anthropic, args.agent_model, client, tools, defaults, case["question"]
-            )
-            results.append(
-                _score_case(case, answer, calls, anthropic, args.judge_model)
-            )
+    try:
+        async with Client(server.mcp) as client:
+            tools, defaults = await _mcp_tool_defs(client)
+            for case in cases:
+                print(f"  running {case['id']} ...", flush=True)
+                answer, calls = await provider.run_agent(
+                    args.agent_model, client, tools, defaults, case["question"]
+                )
+                results.append(
+                    await _score_case(case, answer, calls, provider, args.judge_model)
+                )
+    finally:
+        await provider.aclose()
 
     buckets: dict[str, list[dict]] = {}
     for row in results:
@@ -409,8 +572,11 @@ async def _run_all(args: argparse.Namespace) -> dict:
     return {
         "run": {
             "timestamp": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+            "provider": provider.name,
             "agent_model": args.agent_model,
             "judge_model": args.judge_model,
+            "judge_pinned": provider.name == "anthropic"
+            and args.judge_model == JUDGE_MODEL,
             "caveat": JUDGE_CAVEAT,
         },
         "overall": _metrics(results),
@@ -421,6 +587,11 @@ async def _run_all(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the SPEC §5 eval suite.")
+    parser.add_argument(
+        "--provider",
+        choices=["anthropic", "openrouter"],
+        help="default: anthropic if ANTHROPIC_API_KEY is set, else openrouter",
+    )
     parser.add_argument("--agent-model", default=DEFAULT_AGENT_MODEL)
     parser.add_argument(
         "--judge-model",
@@ -431,16 +602,39 @@ def main() -> None:
     args = parser.parse_args()
 
     _load_dotenv()
-    if not os.environ.get("ANTHROPIC_API_KEY"):
+    provider_name = args.provider or (
+        "anthropic"
+        if os.environ.get("ANTHROPIC_API_KEY")
+        else "openrouter"
+        if os.environ.get("OPENROUTER_API_KEY")
+        else None
+    )
+    if provider_name is None:
         sys.exit(
-            "ANTHROPIC_API_KEY is not set (environment or .env). Evals are "
-            "opt-in and call the Anthropic API; see SPEC §5.5."
+            "No API key found: set ANTHROPIC_API_KEY (spec default) or "
+            "OPENROUTER_API_KEY (environment or .env). Evals are opt-in and "
+            "call a model API; see SPEC §5.5."
         )
+    if provider_name == "openrouter":
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            sys.exit("OPENROUTER_API_KEY is not set (environment or .env).")
+        if args.agent_model == DEFAULT_AGENT_MODEL or args.judge_model == JUDGE_MODEL:
+            sys.exit(
+                "With --provider openrouter, pass explicit OpenRouter model ids "
+                "for BOTH --agent-model and --judge-model (the Anthropic-pinned "
+                "defaults are not valid OpenRouter ids)."
+            )
+        provider: Any = OpenRouterProvider()
+    else:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            sys.exit("ANTHROPIC_API_KEY is not set (environment or .env).")
+        provider = AnthropicProvider()
 
-    report = asyncio.run(_run_all(args))
+    report = asyncio.run(_run_all(args, provider))
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    stem = f"{report['run']['timestamp']}-{args.agent_model}"
+    safe_model = re.sub(r"[^A-Za-z0-9._-]", "_", args.agent_model)
+    stem = f"{report['run']['timestamp']}-{safe_model}"
     json_path = RESULTS_DIR / f"{stem}.json"
     json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     summary = _render_summary(report)
