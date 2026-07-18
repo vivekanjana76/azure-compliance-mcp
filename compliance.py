@@ -205,8 +205,12 @@ async def run_check_compliance(
     those are reachable via ``status_filter="not_evaluable"`` (or ``"all"``).
     """
     if control is not None and control not in CONTROLS:
+        # Includes agents passing a None-like string ("none"): steer them to
+        # omission instead of guessing a sentinel (#28).
         raise ToolError(
-            f"Unknown control {control!r}. Valid controls: {', '.join(CONTROLS)}."
+            f"Unknown control {control!r}. Valid controls: {', '.join(CONTROLS)}. "
+            "Omit the control parameter (or pass null) to check every "
+            "applicable control."
         )
     if status_filter not in STATUS_FILTERS:
         raise ToolError(

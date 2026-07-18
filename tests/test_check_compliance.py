@@ -188,6 +188,16 @@ def test_invalid_control_raises_toolerror():
         _run(control="not_a_control")
 
 
+def test_control_none_string_raises_toolerror_and_hints_omission():
+    # Evals caught an agent passing the literal string "none" instead of
+    # omitting the parameter (#28). It must stay invalid — never a silent
+    # "check everything" — and the error must steer toward omission.
+    with pytest.raises(ToolError, match="Omit the control parameter"):
+        _run(control="none")
+    with pytest.raises(ToolError, match="Unknown control"):
+        _run(control="None")
+
+
 def test_invalid_status_filter_raises_toolerror():
     with pytest.raises(ToolError, match="Invalid status_filter"):
         _run(status_filter="maybe")
@@ -238,6 +248,39 @@ def test_client_scope_filter():
     rows = asyncio.run(_call()).data
     assert len(rows) == 9
     assert all(r.resourceGroup == "rg-prod" for r in rows)
+
+
+def test_client_control_none_string_rejected():
+    # Through the MCP client the string "none" fails schema validation (it is
+    # not in the enum and must never become one — omission is the way).
+    async def _call():
+        async with Client(server.mcp) as client:
+            return await client.call_tool("check_compliance", {"control": "none"})
+
+    with pytest.raises(ToolError):
+        asyncio.run(_call())
+
+
+def test_control_schema_expresses_optionality_without_none_literal():
+    # The schema advertises optionality via null + omission; the description
+    # must never phrase it as a None-like value to pass (#28), and "none" must
+    # not be a valid enum member (that would paper over the defect).
+    async def _schema():
+        async with Client(server.mcp) as client:
+            tools = {t.name: t for t in await client.list_tools()}
+            return tools["check_compliance"].inputSchema
+
+    control = asyncio.run(_schema())["properties"]["control"]
+    description = control.get("description", "")
+    assert "omit" in description.lower()
+    assert "or none" not in description.lower()
+    enums = [
+        alt["enum"]
+        for alt in control.get("anyOf", [])
+        if isinstance(alt, dict) and "enum" in alt
+    ]
+    assert enums, "control should still be a strict enum"
+    assert all("none" not in [str(v).lower() for v in e] for e in enums)
 
 
 def test_control_constant_matches_spec():
