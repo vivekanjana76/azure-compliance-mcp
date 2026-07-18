@@ -443,15 +443,31 @@ async def _score_case(
         judge_outcome is None or judge_outcome["ok"]
     )
 
+    # Trajectory metrics (SPEC §5.3): eventual success can hide an agent that
+    # flailed first — a wrong tool, or an invalid call that raised ToolError,
+    # before recovering. Score the FIRST call separately and count errors, so
+    # first-try-right and flail-then-recover are visibly different.
+    errored_calls = sum(1 for c in calls if c["is_error"])
+    first_call = calls[0] if calls else None
+
     if expected_tool is None:
         # Declining IS the correct routing (SPEC §5.3): tool selection passes
         # iff the agent declined rather than answered — which is exactly what
-        # the answer check (judge rubric) grades. No args to constrain.
+        # the answer check (judge rubric) grades. No args to constrain, and
+        # exploration before declining is allowed, so first-call metrics are
+        # vacuously true (errored_calls still counts).
         tool_ok, args_ok = answer_ok, True
+        first_tool_ok = first_args_ok = True
         bucket = "declined"
     else:
-        tool_ok = bool(matching)
+        if case.get("require_all_tools"):
+            # Combination case: EVERY listed tool must have been called.
+            tool_ok = set(expected_set) <= {c["tool"] for c in calls}
+        else:
+            tool_ok = bool(matching)
         args_ok = bool(arg_ok_calls) if matching else False
+        first_tool_ok = first_call is not None and first_call["tool"] in expected_set
+        first_args_ok = first_tool_ok and _args_match(first_call, expected_args)
         bucket = matching[-1]["tool"] if matching else expected_set[0]
 
     return {
@@ -464,6 +480,9 @@ async def _score_case(
         "tool_ok": tool_ok,
         "args_ok": args_ok,
         "answer_ok": answer_ok,
+        "first_call_tool_ok": first_tool_ok,
+        "first_call_args_ok": first_args_ok,
+        "errored_calls": errored_calls,
         "passed": tool_ok and args_ok and answer_ok,
         "assert_outcomes": assert_outcomes,
         "judge": judge_outcome,
@@ -484,12 +503,18 @@ def _metrics(rows: list[dict]) -> dict:
         "tool_selection": pct("tool_ok"),
         "argument_correctness": pct("args_ok"),
         "answer_correctness": pct("answer_ok"),
+        # Trajectory metrics: the FIRST call, before any recovery (SPEC §5.3).
+        "first_call_tool": pct("first_call_tool_ok"),
+        "first_call_args": pct("first_call_args_ok"),
+        "errored_calls": sum(r["errored_calls"] for r in rows),
         "passed": sum(r["passed"] for r in rows),
     }
 
 
 def _failure_reason(row: dict) -> str:
     reasons = []
+    if row.get("run_error"):
+        reasons.append(f"run error: {row['run_error']}")
     if not row["tool_ok"]:
         called = sorted({c["tool"] for c in row["tool_calls"]}) or ["<no tool>"]
         if row["expected_tool"] is None:
@@ -522,20 +547,25 @@ def _render_summary(report: dict) -> str:
         ),
         f"- caveat: {report['run']['caveat']}",
         "",
-        "| bucket | cases | tool selection | argument correctness | answer correctness |",
-        "|---|---|---|---|---|",
+        "| bucket | cases | tool selection | argument correctness "
+        "| answer correctness | first-call tool | first-call args | errored calls |",
+        "|---|---|---|---|---|---|---|---|",
     ]
-    for bucket, m in sorted(report["per_tool"].items()):
-        lines.append(
-            f"| {bucket} | {m['cases']} | {m['tool_selection']}% "
-            f"| {m['argument_correctness']}% | {m['answer_correctness']}% |"
+
+    def row_line(label: str, m: dict) -> str:
+        return (
+            f"| {label} | {m['cases']} | {m['tool_selection']}% "
+            f"| {m['argument_correctness']}% | {m['answer_correctness']}% "
+            f"| {m['first_call_tool']}% | {m['first_call_args']}% "
+            f"| {m['errored_calls']} |"
         )
+
+    for bucket, m in sorted(report["per_tool"].items()):
+        lines.append(row_line(bucket, m))
     overall = report["overall"]
-    lines.append(
-        f"| **overall** | {overall['cases']} | {overall['tool_selection']}% "
-        f"| {overall['argument_correctness']}% | {overall['answer_correctness']}% |"
-    )
+    lines.append(row_line("**overall**", overall))
     lines += ["", f"**Passed {overall['passed']}/{overall['cases']} cases.**", ""]
+
     failed = [r for r in report["cases"] if not r["passed"]]
     if failed:
         lines.append("## Failed cases")
@@ -543,10 +573,52 @@ def _render_summary(report: dict) -> str:
         for row in failed:
             lines.append(f"- `{row['id']}` — {_failure_reason(row)}")
         lines.append("")
+
+    # Recoveries are not failures, but they must be visible (SPEC §5.3): a case
+    # that only succeeds after a wrong or invalid call is listed here.
+    rough = [
+        r
+        for r in report["cases"]
+        if not r["first_call_tool_ok"]
+        or not r["first_call_args_ok"]
+        or r["errored_calls"]
+    ]
+    if rough:
+        lines.append("## First-call misses & recoveries")
+        lines.append("")
+        for row in rough:
+            first = row["tool_calls"][0] if row["tool_calls"] else None
+            first_desc = (
+                f"`{first['tool']}({json.dumps(first['args'])})`"
+                if first
+                else "no tool call"
+            )
+            notes = []
+            if not row["first_call_tool_ok"]:
+                notes.append("first call: wrong tool")
+            elif not row["first_call_args_ok"]:
+                notes.append("first call: args missed constraints")
+            if row["errored_calls"]:
+                notes.append(f"{row['errored_calls']} errored call(s)")
+            outcome = "eventually passed" if row["passed"] else "FAILED"
+            lines.append(
+                f"- `{row['id']}` — {'; '.join(notes)} — first call {first_desc} "
+                f"— {outcome}"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 
 # --- entrypoint ----------------------------------------------------------------
+
+
+class _NeverJudge:
+    """Judge stand-in for cases whose run errored: nothing can pass."""
+
+    async def judge(
+        self, judge_model: str, question: str, answer: str, rubric: str
+    ) -> dict:
+        return {"ok": False, "reason": "case did not complete (run error)"}
 
 
 async def _run_all(args: argparse.Namespace, provider: Any) -> dict:
@@ -557,12 +629,22 @@ async def _run_all(args: argparse.Namespace, provider: Any) -> dict:
             tools, defaults = await _mcp_tool_defs(client)
             for case in cases:
                 print(f"  running {case['id']} ...", flush=True)
-                answer, calls = await provider.run_agent(
-                    args.agent_model, client, tools, defaults, case["question"]
-                )
-                results.append(
-                    await _score_case(case, answer, calls, provider, args.judge_model)
-                )
+                # A dead case (API outage, exhausted quota) must not lose the
+                # whole run: record it as failed with the error and continue.
+                try:
+                    answer, calls = await provider.run_agent(
+                        args.agent_model, client, tools, defaults, case["question"]
+                    )
+                    row = await _score_case(
+                        case, answer, calls, provider, args.judge_model
+                    )
+                except Exception as exc:
+                    print(f"    case errored: {exc}", flush=True)
+                    row = await _score_case(
+                        case, f"<run error: {exc}>", [], _NeverJudge(), ""
+                    )
+                    row["run_error"] = str(exc)
+                results.append(row)
     finally:
         await provider.aclose()
 

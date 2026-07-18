@@ -326,6 +326,9 @@ Each case:
     - not_mentions: vm-legacy-01       # deallocated VM must not appear as
                                        # "pending" in the prose either
   judge_rubric: null                   # set only for open-ended prose cases
+  # optional: require_all_tools: true — EVERY tool in expected_tool must have
+  # been called (combination cases: e.g. compliance + patching for one VM),
+  # not just one of them
 ```
 
 **Coverage requirements:**
@@ -357,7 +360,8 @@ Reported **per tool and overall** (unanswerable/ambiguous cases roll up under
 the tool actually invoked, or "declined" for `expected_tool: null`):
 
 1. **Tool-selection accuracy** — the agent's substantive tool call is in
-   `expected_tool` (for `null` cases: the agent declined rather than answered).
+   `expected_tool` (for `null` cases: the agent declined rather than answered;
+   for `require_all_tools` cases: every listed tool was called).
 2. **Argument correctness** — among correctly-routed calls, all
    `expected_args` constraints hold (exact values, `one_of`, `contains`,
    `absent`).
@@ -366,6 +370,26 @@ the tool actually invoked, or "declined" for `expected_tool: null`):
 
 A case passes only if all three hold; the report shows each metric separately
 so a routing regression is distinguishable from an answer-quality regression.
+
+**Trajectory metrics.** The three metrics above measure *eventual* success,
+which can hide an agent that flailed before recovering (e.g. an invalid
+argument literal that raised `ToolError`, followed by a corrected call). Three
+trajectory metrics are therefore reported alongside them, per tool and
+overall:
+
+4. **First-call tool correctness** — the agent's *first* tool call was to an
+   expected tool, before any recovery.
+5. **First-call argument correctness** — that first call also satisfied every
+   `expected_args` constraint.
+6. **Errored calls** — the count of tool calls that raised `ToolError`
+   (invalid arguments, unknown values) across the run.
+
+For `expected_tool: null` cases the first-call metrics are vacuously true
+(exploration before declining is explicitly allowed); errored calls still
+count. Recoveries are not failures — a case that recovers still passes — but
+the report lists every first-call miss and errored call in a dedicated
+section, so a first-try-right agent and a flail-then-recover agent are never
+indistinguishable again.
 
 ### 5.4 Scoring
 

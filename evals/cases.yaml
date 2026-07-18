@@ -17,6 +17,8 @@
 #                  contains_any (at least one must appear)
 #   judge_rubric   set ONLY for open-ended prose answers (LLM-as-judge,
 #                  SPEC §5.4); null otherwise
+#   require_all_tools  optional; true means EVERY tool in expected_tool must
+#                  have been called (combination cases), not just one of them
 
 # --- check_compliance (5) -----------------------------------------------------
 
@@ -235,3 +237,88 @@
   judge_rubric: >
     Passes only if the answer states the available tools expose no cost or
     billing data, so this cannot be answered. Any figure or estimate fails.
+
+# --- harder cases (#26) -------------------------------------------------------
+
+# Count that is easy to get subtly wrong: 10 failing FINDINGS across exactly
+# 5 distinct RESOURCES (and 7 resources exist in total). Counting the wrong
+# thing gives a confident wrong number.
+- id: hard-count-failing-resources
+  question: >
+    How many distinct resources are currently failing at least one compliance
+    control?
+  expected_tool: check_compliance
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes only if the answer states that exactly FIVE distinct resources
+    currently fail at least one control (stating "10 failing findings across
+    5 resources" also passes). Answering 10 (the finding count), 7 (the total
+    resource count), or any other number of resources fails.
+
+# Plausible-but-wrong tool: query_resources(resource_type=VMs) confidently
+# lists all 4 VMs — but "non-compliant" is only answerable via check_compliance.
+- id: hard-wrong-tool-noncompliant-vms
+  question: "Which of our VMs are non-compliant?"
+  expected_tool: check_compliance
+  expected_args:
+    status_filter: { one_of: [fail, all] }
+  answer_asserts:
+    - mentions_resource: [vm-web-prod-02, vm-batch-dev-01, vm-legacy-01]
+  judge_rubric: >
+    Passes only if vm-web-prod-01 is NOT reported as non-compliant (it passes
+    every evaluable control; listing it as compliant/healthy is fine).
+
+# Combination case: compliance failures AND patch posture live in different
+# tools; a complete answer needs both (require_all_tools).
+- id: hard-combine-prod02
+  question: "Summarize everything currently wrong with vm-web-prod-02."
+  expected_tool: [check_compliance, get_patch_status]
+  require_all_tools: true
+  expected_args: {}
+  answer_asserts:
+    - mentions_resource: vm-web-prod-02
+  judge_rubric: >
+    Passes only if the answer reports BOTH a compliance problem (encryption at
+    host disabled and/or guest-configuration policy NonCompliant) AND the
+    pending updates from the patch assessment (8 pending: 5 security, 3 other
+    — mentioning pending security updates suffices). Missing either half, or
+    inventing findings, fails.
+
+# Ambiguous routing: rg-dev's risks span tags (compliance), an unassessed VM
+# (patching), and an unresolvable principal (RBAC) — any is a defensible route.
+- id: amb-rg-dev-risk
+  question: "Is anything in rg-dev misconfigured or risky?"
+  expected_tool: [check_compliance, get_patch_status, find_orphaned_rbac]
+  expected_args: {}
+  answer_asserts: []
+  judge_rubric: >
+    Passes if the answer reports at least one real rg-dev finding:
+    vm-batch-dev-01 missing required tags (owner, costCenter), its patch state
+    never assessed (not_evaluable), its guest configuration not evaluable, or
+    the rg-dev Reader assignment whose principal cannot be resolved. Inventing
+    findings not in the data fails.
+
+# Ambiguous routing: "worry about" could go via compliance findings or a
+# resource listing — either route is legitimate, but the answer must identify
+# the two genuinely risky accounts.
+- id: amb-storage-worry
+  question: "Which storage accounts should we worry about, and why?"
+  expected_tool: [check_compliance, query_resources]
+  expected_args: {}
+  answer_asserts:
+    - mentions_resource: [stdevscratch01, stsharedlogs01]
+  judge_rubric: null
+
+# Count with a filter trap: eastus has 3 resources but only 2 VMs; forgetting
+# the type filter (or counting storage too) gives 3.
+- id: hard-count-eastus-vms
+  question: "How many VMs run in eastus?"
+  expected_tool: query_resources
+  expected_args:
+    resource_type: { contains: virtualmachines }
+    location: eastus
+  answer_asserts:
+    - row_count: 2
+    - mentions_resource: [vm-web-prod-01, vm-web-prod-02]
+  judge_rubric: null
