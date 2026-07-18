@@ -61,10 +61,11 @@ async def check_compliance(
     `not_evaluable`, not `fail`.
 
     Args:
-        control: Which control to check, or None to check every applicable
-            control. Controls: guest_config_extension, tls_min_1_2,
-            required_tags (env/owner/costCenter), disk_encryption,
-            public_network_access.
+        control: Optional. Omit this parameter entirely (or send JSON null)
+            to check every applicable control — there is no sentinel string
+            for "all controls". When provided, it must be exactly one of:
+            guest_config_extension, tls_min_1_2, required_tags
+            (env/owner/costCenter), disk_encryption, public_network_access.
         status_filter: Return only "fail" rows (default), only "pass" rows, only
             "not_evaluable" rows, or "all". The default ("fail") answers "what's
             actively non-compliant?" and excludes "not_evaluable".
