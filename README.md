@@ -94,6 +94,28 @@ uv run ruff check .         # lint
 uv run ruff format --check . # format
 ```
 
+### Evals (opt-in)
+
+Tests prove the tools behave; the eval suite ([SPEC §5](./SPEC.md)) checks the
+property the server exists for: *given a natural-language question, does an
+agent call the right tool, with the right arguments, and answer correctly* —
+including saying "that can't be determined" when the honest answer is
+`not_evaluable`.
+
+```bash
+# needs ANTHROPIC_API_KEY (env or the gitignored .env); calls the API — costs money
+uv run --group evals python evals/run.py                     # full suite (~20 cases)
+uv run --group evals python evals/run.py --cases rbac        # filter by case id
+uv run --group evals python evals/run.py --agent-model <id>  # evaluate another agent model
+```
+
+Runs against **mock mode only** (deterministic, no Azure credentials). Results
+land in `evals/results/<timestamp>-<model>.json` plus a rendered summary;
+they're gitignored except deliberately committed `baseline-*` files. Structured
+assertions are exact-match; open-ended prose is scored by a **pinned** LLM
+judge whose ~85–92% human-agreement caveat is printed in every report — judge
+scores are signal, not ground truth. Deliberately **not** in CI (SPEC §5.6).
+
 ## Security
 
 - All Azure tools are **read-only** — nothing in this server modifies Azure resources.

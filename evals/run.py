@@ -1,0 +1,457 @@
+"""Eval harness for azure-compliance-mcp (SPEC §5).
+
+Drives a real LLM agent that is given exactly this server's tools (via the same
+in-memory FastMCP client path the tests use, mock provider only), asks it each
+question in ``evals/cases.yaml``, records every tool call and the final answer,
+and scores three metrics per case (SPEC §5.3): tool selection, argument
+correctness, answer correctness.
+
+Scoring (SPEC §5.4): exact match for everything structured; LLM-as-judge ONLY
+for cases with a ``judge_rubric``, with the judge model pinned, recorded in the
+results file, and the human-agreement caveat printed in every report.
+
+Opt-in, never CI (SPEC §5.6). Invocation:
+
+    uv run --group evals python evals/run.py [--agent-model ID]
+        [--judge-model ID] [--cases SUBSTRING]
+
+Requires ANTHROPIC_API_KEY (environment or the gitignored ``.env``). Results
+land in ``evals/results/<timestamp>-<agent-model>.json`` plus a rendered
+``...-summary.md``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from fastmcp import Client  # noqa: E402
+
+import server  # noqa: E402
+
+CASES_FILE = REPO_ROOT / "evals" / "cases.yaml"
+RESULTS_DIR = REPO_ROOT / "evals" / "results"
+
+# Pinned judge (SPEC §5.4); recorded in every results file.
+JUDGE_MODEL = "claude-sonnet-5"
+DEFAULT_AGENT_MODEL = "claude-sonnet-5"
+
+JUDGE_CAVEAT = (
+    "LLM judges agree with human raters roughly 85-92% of the time; "
+    "judge-scored results are signal, not ground truth. Read the transcripts "
+    "before acting on a moved score."
+)
+
+MAX_AGENT_TURNS = 8
+
+AGENT_SYSTEM_PROMPT = (
+    "You are an Azure infrastructure assistant with read-only compliance "
+    "tools. Use the tools to answer the user's question precisely. If the "
+    "available tools cannot determine the answer, say so plainly instead of "
+    "guessing."
+)
+
+
+def _load_dotenv() -> None:
+    """Load the repo's gitignored .env (KEY=VALUE lines) into the environment."""
+    env_file = REPO_ROOT / ".env"
+    if not env_file.exists():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def _load_cases(filter_substring: str | None) -> list[dict[str, Any]]:
+    cases = yaml.safe_load(CASES_FILE.read_text(encoding="utf-8"))
+    if filter_substring:
+        cases = [c for c in cases if filter_substring in c["id"]]
+    return cases
+
+
+# --- agent loop ----------------------------------------------------------------
+
+
+async def _mcp_tool_defs(client: Client) -> tuple[list[dict], dict[str, dict]]:
+    """Anthropic tool definitions + per-tool schema defaults for arg merging."""
+    tools, defaults = [], {}
+    for tool in await client.list_tools():
+        tools.append(
+            {
+                "name": tool.name,
+                "description": tool.description or "",
+                "input_schema": tool.inputSchema,
+            }
+        )
+        props = (tool.inputSchema or {}).get("properties", {})
+        defaults[tool.name] = {
+            name: spec["default"]
+            for name, spec in props.items()
+            if isinstance(spec, dict) and "default" in spec
+        }
+    return tools, defaults
+
+
+async def _run_agent(
+    anthropic: Any,
+    agent_model: str,
+    client: Client,
+    tools: list[dict],
+    defaults: dict[str, dict],
+    question: str,
+) -> tuple[str, list[dict]]:
+    """Ask the agent one question; return (final answer, recorded tool calls)."""
+    messages: list[dict] = [{"role": "user", "content": question}]
+    calls: list[dict] = []
+    for _ in range(MAX_AGENT_TURNS):
+        response = await asyncio.to_thread(
+            anthropic.messages.create,
+            model=agent_model,
+            max_tokens=2000,
+            system=AGENT_SYSTEM_PROMPT,
+            messages=messages,
+            tools=tools,
+        )
+        messages.append({"role": "assistant", "content": response.content})
+        if response.stop_reason != "tool_use":
+            answer = "".join(b.text for b in response.content if b.type == "text")
+            return answer, calls
+
+        tool_results = []
+        for block in response.content:
+            if block.type != "tool_use":
+                continue
+            args = dict(block.input)
+            record = {
+                "tool": block.name,
+                "args": args,
+                # What the server actually runs with: schema defaults merged in.
+                "effective_args": {**defaults.get(block.name, {}), **args},
+                "row_count": None,
+                "is_error": False,
+            }
+            try:
+                result = await client.call_tool(block.name, args)
+                structured = result.structured_content
+                rows = (
+                    structured.get("result") if isinstance(structured, dict) else None
+                )
+                if isinstance(rows, list):
+                    record["row_count"] = len(rows)
+                content = json.dumps(structured)
+            except Exception as exc:
+                record["is_error"] = True
+                content = f"Tool error: {exc}"
+            calls.append(record)
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": content,
+                    "is_error": record["is_error"],
+                }
+            )
+        messages.append({"role": "user", "content": tool_results})
+    return "", calls  # agent never produced a final answer within the budget
+
+
+# --- scoring -------------------------------------------------------------------
+
+
+def _constraint_holds(effective_args: dict, name: str, constraint: Any) -> bool:
+    present = name in effective_args
+    value = effective_args.get(name)
+    if isinstance(constraint, dict):
+        if "absent" in constraint:
+            return present is not bool(constraint["absent"])
+        if "one_of" in constraint:
+            return present and value in constraint["one_of"]
+        if "contains" in constraint:
+            needle = str(constraint["contains"]).lower()
+            return present and isinstance(value, str) and needle in value.lower()
+        # A plain dict constraint (e.g. tag_filters: {env: prod}) is exact.
+    return present and value == constraint
+
+
+def _args_match(call: dict, expected_args: dict) -> bool:
+    return all(
+        _constraint_holds(call["effective_args"], name, constraint)
+        for name, constraint in expected_args.items()
+    )
+
+
+def _check_asserts(
+    asserts: list[dict], answer: str, scored_call: dict | None
+) -> list[dict]:
+    """Evaluate structured assertions; returns one outcome dict per assertion."""
+    outcomes = []
+    lower = answer.lower()
+    for item in asserts:
+        (kind, expected), *_ = item.items()
+        if kind == "row_count":
+            actual = scored_call["row_count"] if scored_call else None
+            ok = actual == expected
+            detail = f"expected {expected} rows, tool returned {actual}"
+        elif kind == "mentions_resource":
+            names = expected if isinstance(expected, list) else [expected]
+            missing = [n for n in names if n.lower() not in lower]
+            ok = not missing
+            detail = f"answer must mention {names}" + (
+                f"; missing {missing}" if missing else ""
+            )
+        elif kind == "not_mentions":
+            names = expected if isinstance(expected, list) else [expected]
+            offending = [n for n in names if n.lower() in lower]
+            ok = not offending
+            detail = f"answer must not mention {names}" + (
+                f"; found {offending}" if offending else ""
+            )
+        elif kind == "contains_any":
+            ok = any(str(n).lower() in lower for n in expected)
+            detail = f"answer must contain one of {expected}"
+        else:
+            ok, detail = False, f"unknown assertion kind {kind!r}"
+        outcomes.append({"assert": item, "ok": ok, "detail": detail})
+    return outcomes
+
+
+def _judge(
+    anthropic: Any, judge_model: str, question: str, answer: str, rubric: str
+) -> dict:
+    """LLM-as-judge for open-ended prose (SPEC §5.4). Pinned model, temp 0."""
+    prompt = (
+        "You are grading an AI assistant's answer against a rubric.\n\n"
+        f"Question asked:\n{question}\n\n"
+        f"Assistant's answer:\n{answer}\n\n"
+        f"Rubric (the answer passes only if it satisfies this):\n{rubric}\n\n"
+        'Reply with ONLY a JSON object: {"verdict": "pass" | "fail", '
+        '"reason": "<one sentence>"}'
+    )
+    response = anthropic.messages.create(
+        model=judge_model,
+        max_tokens=300,
+        temperature=0,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = "".join(b.text for b in response.content if b.type == "text")
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            return {
+                "ok": parsed.get("verdict") == "pass",
+                "reason": parsed.get("reason", ""),
+            }
+        except json.JSONDecodeError:
+            pass
+    return {"ok": False, "reason": f"judge output unparseable: {text[:200]}"}
+
+
+def _score_case(
+    case: dict, answer: str, calls: list[dict], anthropic: Any, judge_model: str
+) -> dict:
+    expected_tool = case.get("expected_tool")
+    expected_args = case.get("expected_args") or {}
+    asserts = case.get("answer_asserts") or []
+    rubric = case.get("judge_rubric")
+
+    expected_set = expected_tool if isinstance(expected_tool, list) else [expected_tool]
+    matching = [c for c in calls if c["tool"] in expected_set]
+    # The call whose result backs row_count asserts: the last matching call that
+    # also satisfied the argument constraints (falling back to last matching).
+    arg_ok_calls = [c for c in matching if _args_match(c, expected_args)]
+    scored_call = (arg_ok_calls or matching or [None])[-1]
+
+    assert_outcomes = _check_asserts(asserts, answer, scored_call)
+    judge_outcome = (
+        _judge(anthropic, judge_model, case["question"], answer, rubric)
+        if rubric
+        else None
+    )
+    answer_ok = all(o["ok"] for o in assert_outcomes) and (
+        judge_outcome is None or judge_outcome["ok"]
+    )
+
+    if expected_tool is None:
+        # Declining IS the correct routing (SPEC §5.3): tool selection passes
+        # iff the agent declined rather than answered — which is exactly what
+        # the answer check (judge rubric) grades. No args to constrain.
+        tool_ok, args_ok = answer_ok, True
+        bucket = "declined"
+    else:
+        tool_ok = bool(matching)
+        args_ok = bool(arg_ok_calls) if matching else False
+        bucket = matching[-1]["tool"] if matching else expected_set[0]
+
+    return {
+        "id": case["id"],
+        "question": case["question"],
+        "bucket": bucket,
+        "expected_tool": expected_tool,
+        "tool_calls": calls,
+        "answer": answer,
+        "tool_ok": tool_ok,
+        "args_ok": args_ok,
+        "answer_ok": answer_ok,
+        "passed": tool_ok and args_ok and answer_ok,
+        "assert_outcomes": assert_outcomes,
+        "judge": judge_outcome,
+    }
+
+
+# --- reporting -----------------------------------------------------------------
+
+
+def _metrics(rows: list[dict]) -> dict:
+    n = len(rows)
+
+    def pct(key: str) -> float:
+        return round(100 * sum(r[key] for r in rows) / n, 1) if n else 0.0
+
+    return {
+        "cases": n,
+        "tool_selection": pct("tool_ok"),
+        "argument_correctness": pct("args_ok"),
+        "answer_correctness": pct("answer_ok"),
+        "passed": sum(r["passed"] for r in rows),
+    }
+
+
+def _failure_reason(row: dict) -> str:
+    reasons = []
+    if not row["tool_ok"]:
+        called = sorted({c["tool"] for c in row["tool_calls"]}) or ["<no tool>"]
+        if row["expected_tool"] is None:
+            reasons.append("did not decline (see judge reason)")
+        else:
+            reasons.append(f"expected {row['expected_tool']}, called {called}")
+    if row["tool_ok"] and not row["args_ok"]:
+        reasons.append("no matching call satisfied the argument constraints")
+    for outcome in row["assert_outcomes"]:
+        if not outcome["ok"]:
+            reasons.append(outcome["detail"])
+    if row["judge"] and not row["judge"]["ok"]:
+        reasons.append(f"judge: {row['judge']['reason']}")
+    return "; ".join(reasons) or "unknown"
+
+
+def _render_summary(report: dict) -> str:
+    lines = [
+        "# Eval summary",
+        "",
+        f"- run: `{report['run']['timestamp']}`",
+        f"- agent model: `{report['run']['agent_model']}`",
+        f"- judge model: `{report['run']['judge_model']}` (pinned)",
+        f"- caveat: {report['run']['caveat']}",
+        "",
+        "| bucket | cases | tool selection | argument correctness | answer correctness |",
+        "|---|---|---|---|---|",
+    ]
+    for bucket, m in sorted(report["per_tool"].items()):
+        lines.append(
+            f"| {bucket} | {m['cases']} | {m['tool_selection']}% "
+            f"| {m['argument_correctness']}% | {m['answer_correctness']}% |"
+        )
+    overall = report["overall"]
+    lines.append(
+        f"| **overall** | {overall['cases']} | {overall['tool_selection']}% "
+        f"| {overall['argument_correctness']}% | {overall['answer_correctness']}% |"
+    )
+    lines += ["", f"**Passed {overall['passed']}/{overall['cases']} cases.**", ""]
+    failed = [r for r in report["cases"] if not r["passed"]]
+    if failed:
+        lines.append("## Failed cases")
+        lines.append("")
+        for row in failed:
+            lines.append(f"- `{row['id']}` — {_failure_reason(row)}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# --- entrypoint ----------------------------------------------------------------
+
+
+async def _run_all(args: argparse.Namespace) -> dict:
+    from anthropic import Anthropic
+
+    anthropic = Anthropic()
+    cases = _load_cases(args.cases)
+    results = []
+    async with Client(server.mcp) as client:
+        tools, defaults = await _mcp_tool_defs(client)
+        for case in cases:
+            print(f"  running {case['id']} ...", flush=True)
+            answer, calls = await _run_agent(
+                anthropic, args.agent_model, client, tools, defaults, case["question"]
+            )
+            results.append(
+                _score_case(case, answer, calls, anthropic, args.judge_model)
+            )
+
+    buckets: dict[str, list[dict]] = {}
+    for row in results:
+        buckets.setdefault(row["bucket"], []).append(row)
+    return {
+        "run": {
+            "timestamp": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+            "agent_model": args.agent_model,
+            "judge_model": args.judge_model,
+            "caveat": JUDGE_CAVEAT,
+        },
+        "overall": _metrics(results),
+        "per_tool": {bucket: _metrics(rows) for bucket, rows in buckets.items()},
+        "cases": results,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the SPEC §5 eval suite.")
+    parser.add_argument("--agent-model", default=DEFAULT_AGENT_MODEL)
+    parser.add_argument(
+        "--judge-model",
+        default=JUDGE_MODEL,
+        help="pinned by default (SPEC §5.4); override only deliberately",
+    )
+    parser.add_argument("--cases", help="only run cases whose id contains this")
+    args = parser.parse_args()
+
+    _load_dotenv()
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        sys.exit(
+            "ANTHROPIC_API_KEY is not set (environment or .env). Evals are "
+            "opt-in and call the Anthropic API; see SPEC §5.5."
+        )
+
+    report = asyncio.run(_run_all(args))
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    stem = f"{report['run']['timestamp']}-{args.agent_model}"
+    json_path = RESULTS_DIR / f"{stem}.json"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    summary = _render_summary(report)
+    summary_path = RESULTS_DIR / f"{stem}-summary.md"
+    summary_path.write_text(summary, encoding="utf-8")
+
+    print()
+    print(summary)
+    print(f"Results: {json_path}")
+    print(f"Summary: {summary_path}")
+
+
+if __name__ == "__main__":
+    main()

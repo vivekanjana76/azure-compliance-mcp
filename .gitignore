@@ -54,4 +54,8 @@ Thumbs.db
 # Jupyter
 .ipynb_checkpoints/
 
+# Eval results (SPEC §5.5) — only curated baselines are committed, deliberately
+evals/results/*
+!evals/results/baseline-*
+
 # Note: uv.lock is intentionally committed (this is an application, not a library).
